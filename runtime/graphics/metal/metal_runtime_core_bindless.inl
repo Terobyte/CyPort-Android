@@ -701,4 +701,3 @@ void register_bindless_sampler_id(uint64_t gpu_id, VkSampler smp, VkSampler cmp_
     }
     vkUpdateDescriptorSets(g_vk->device(), cmp_smp != VK_NULL_HANDLE ? 2u : 1u, w, 0, nullptr);
 }
-
