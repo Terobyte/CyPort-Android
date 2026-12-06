@@ -106,8 +106,11 @@ vk::VkContext* g_vk = nullptr;
 // Vulkan format helpers, render target views, barriers: metal_runtime_core_formats_barriers.inl
 #include "metal_runtime_core_formats_barriers.inl"
 
-// Driver self-test, bindless infrastructure and the args ring: metal_runtime_core_bindless.inl
+// Driver self-test and bindless infrastructure (descriptor layout, texture buffers, sampler ids): metal_runtime_core_bindless.inl
 #include "metal_runtime_core_bindless.inl"
+
+// The args ring (StageArgs / setBytes data read by recorded draws and dispatches): metal_runtime_core_args_ring.inl
+#include "metal_runtime_core_args_ring.inl"
 
 // MTLHeap placement and the texture memory pool: metal_runtime_mem_heaps.inl
 #include "metal_runtime_mem_heaps.inl"
