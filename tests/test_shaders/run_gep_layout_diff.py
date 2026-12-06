@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from run_air_corpus import HEADERS, METAL, ROOT, TRANSLATOR, WORK  # noqa: E402  (the translator's file list)
+from run_air_corpus import FRAGMENTS, HEADERS, METAL, ROOT, TRANSLATOR, WORK  # noqa: E402  (the translator's file list)
 
 SOURCES = [ROOT / "tests" / "test_shaders" / "gep_layout_diff.cpp"] + TRANSLATOR + [
     METAL / "metal_shaders.cpp",
@@ -26,7 +26,7 @@ def main():
         return 2
     WORK.mkdir(parents=True, exist_ok=True)
     exe = WORK / "gep_layout_diff.exe"
-    deps = SOURCES + HEADERS
+    deps = SOURCES + HEADERS + FRAGMENTS
     if not exe.exists() or exe.stat().st_mtime < max(p.stat().st_mtime for p in deps):
         cmd = ["zig", "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-g0", "-w",
                "-I", str(ROOT / "runtime")] + [str(s) for s in SOURCES] + ["-o", str(exe)]
