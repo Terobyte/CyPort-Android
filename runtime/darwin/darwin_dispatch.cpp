@@ -106,14 +106,15 @@ bool latching_decr_is_zero(int32_t* where) {
 void* byref_copy(void* arg) {
     auto* src = static_cast<Byref*>(arg);
     if (!src) return nullptr;
-    Byref* fwd = src->forwarding ? src->forwarding : src;
+    Byref* raw_fwd = __atomic_load_n(&src->forwarding, __ATOMIC_ACQUIRE);
+    Byref* fwd = raw_fwd ? raw_fwd : src;
     if ((__atomic_load_n(&fwd->flags, __ATOMIC_ACQUIRE) & kBlockRefcountMask) == 0) {
         // Stack byref: move it to the heap. Refcount 2 = one for the caller, one for the stack copy.
         auto* copy = static_cast<Byref*>(std::malloc(src->size));
+        if (!copy) return nullptr;
         copy->isa = nullptr;
         copy->flags = src->flags | kByrefNeedsFree | 4;
         copy->forwarding = copy;
-        src->forwarding = copy;
         copy->size = src->size;
         if (src->flags & kByrefHasCopyDispose) {
             auto* s2 = reinterpret_cast<ByrefCopyDispose*>(src + 1);
@@ -127,7 +128,17 @@ void* byref_copy(void* arg) {
         } else {
             std::memmove(copy + 1, src + 1, src->size - sizeof(Byref));
         }
-        return copy;
+        Byref* expected = raw_fwd;
+        if (__atomic_compare_exchange_n(&src->forwarding, &expected, copy, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return copy;
+        }
+        // Another thread promoted `src` first: tear down the losing copy and retain the winner's forwarding.
+        if (copy->flags & kByrefHasCopyDispose) {
+            reinterpret_cast<ByrefCopyDispose*>(copy + 1)->destroy(copy);
+        }
+        std::free(copy);
+        fwd = expected ? expected : src;
     }
     if (fwd->flags & kByrefNeedsFree) latching_incr(&fwd->flags);
     return fwd;
@@ -136,7 +147,8 @@ void* byref_copy(void* arg) {
 void byref_release(void* arg) {
     auto* b = static_cast<Byref*>(arg);
     if (!b) return;
-    b = b->forwarding ? b->forwarding : b;
+    Byref* fwd = __atomic_load_n(&b->forwarding, __ATOMIC_ACQUIRE);
+    b = fwd ? fwd : b;
     if (!(b->flags & kByrefNeedsFree)) return;  // still on the stack
     if (latching_decr_is_zero(&b->flags)) {
         if (b->flags & kByrefHasCopyDispose) {
@@ -199,8 +211,17 @@ void* clone_block_for_async(void* blk_raw) { return block_copy_impl(blk_raw); }
 
 // Concurrent queues grow like GCD's overcommitting root queues: when every worker is busy (e.g. a block
 // that sleeps in a loop, like CP2077's controller-assignment waiter at 0x100030aa0) a new worker is
-// started, up to kMaxConcurrentWorkers. A fixed pool of 4 let long-running blocks starve the rest.
-constexpr size_t kMaxConcurrentWorkers = 64;
+// started, up to max_concurrent_workers(). A fixed pool of 4 let long-running blocks starve the rest,
+// while an uncapped 64 per queue risks thread explosion on 8-core Android ARM64.
+constexpr size_t kMaxConcurrentWorkers = 16;
+
+size_t max_concurrent_workers() {
+    static const size_t cap = []() {
+        const uint32_t hw = std::thread::hardware_concurrency();
+        return static_cast<size_t>(std::min<uint32_t>(kMaxConcurrentWorkers, std::max<uint32_t>(8u, hw)));
+    }();
+    return cap;
+}
 
 struct DispatchQueue : objc::ObjcObject {
     std::string label;
@@ -235,7 +256,7 @@ struct DispatchQueue : objc::ObjcObject {
         {
             std::lock_guard lock(mtx);
             tasks.push_back(copied_block);
-            if (!serial && idle < tasks.size() && workers.size() < kMaxConcurrentWorkers) {
+            if (!serial && idle < tasks.size() && workers.size() < max_concurrent_workers()) {
                 workers.emplace_back([this]() { worker_loop(); });
                 CYP_LOGI("CYP_GCD", "Queue '%s': all %zu workers busy, started worker #%zu (pending=%zu)",
                          label.c_str(), workers.size() - 1, workers.size(), tasks.size());

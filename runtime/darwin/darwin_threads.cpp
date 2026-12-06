@@ -1385,7 +1385,9 @@ struct MachSemaphore {
     FutexSemaphore fsem{0, SemKind::Mach};
     sem_t legacy_sem{};
     std::atomic<uint32_t> generation{0};  // bumped by semaphore_destroy: the waiters it releases get KERN_TERMINATED
+    std::atomic<uint32_t> use_state{0};   // active callers inside signal/wait
     std::atomic<bool> legacy{false};
+    bool legacy_initialized = false;
 };
 
 constexpr uint32_t kSemChunkBits = 10;
@@ -1401,11 +1403,28 @@ std::vector<uint32_t> g_sem_free_names;
 std::vector<MachSemaphore*> g_sem_free_objs;
 std::atomic<uint64_t> g_sem_signals{0}, g_sem_waits{0}, g_sem_created{0}, g_sem_bad{0};
 
-MachSemaphore* sem_lookup(uint32_t name) {
+void sem_release_user(MachSemaphore* s) {
+    s->use_state.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+struct SemUserGuard {
+    MachSemaphore* s = nullptr;
+    ~SemUserGuard() {
+        if (s) sem_release_user(s);
+    }
+};
+
+MachSemaphore* sem_lookup_acquire(uint32_t name, uint32_t* out_gen = nullptr) {
+    std::lock_guard lock(g_sem_table_mtx);
     const uint32_t ci = name >> kSemChunkBits;
     if (ci >= kSemMaxChunks) return nullptr;
-    SemChunk* c = g_sem_chunks[ci].load(std::memory_order_acquire);
-    return c ? c->slots[name & (kSemChunkSize - 1)].load(std::memory_order_acquire) : nullptr;
+    SemChunk* c = g_sem_chunks[ci].load(std::memory_order_relaxed);
+    if (!c) return nullptr;
+    MachSemaphore* s = c->slots[name & (kSemChunkSize - 1)].load(std::memory_order_relaxed);
+    if (!s) return nullptr;
+    s->use_state.fetch_add(1, std::memory_order_relaxed);
+    if (out_gen) *out_gen = s->generation.load(std::memory_order_relaxed);
+    return s;
 }
 
 // A name with no semaphore: counted and logged with the caller (first 8). xnu's port_name_to_semaphore answers
@@ -1450,21 +1469,26 @@ extern "C" int darwin_mach_semaphore_create(uint32_t /*task*/, uint32_t* out_sem
     }
     std::lock_guard lock(g_sem_table_mtx);
     MachSemaphore* sem = nullptr;
-    // Reuse a destroyed object: the newest one (as before) on the legacy path; on the futex path the newest one no
-    // thread is still inside (a waiter released by the destroy may not have taken its count yet).
+    // Reuse a destroyed object only once no thread is inside signal/wait and (on futex mode) the semaphore is idle.
     for (size_t i = g_sem_free_objs.size(); i-- > 0;) {
-        if (legacy || g_sem_free_objs[i]->fsem.idle()) {
-            sem = g_sem_free_objs[i];
+        MachSemaphore* cand = g_sem_free_objs[i];
+        if (cand->use_state.load(std::memory_order_acquire) == 0 && (legacy || cand->fsem.idle())) {
+            sem = cand;
             g_sem_free_objs.erase(g_sem_free_objs.begin() + static_cast<std::ptrdiff_t>(i));
             break;
         }
     }
     if (!sem) sem = new MachSemaphore();
     if (legacy) {
+        if (sem->legacy_initialized) {
+            sem_destroy(&sem->legacy_sem);
+            sem->legacy_initialized = false;
+        }
         if (sem_init(&sem->legacy_sem, 0, static_cast<unsigned int>(value)) != 0) {
             g_sem_free_objs.push_back(sem);
             return kKernFailure;
         }
+        sem->legacy_initialized = true;
     } else {
         sem->fsem.reset(value);
     }
@@ -1502,10 +1526,15 @@ extern "C" int darwin_mach_semaphore_destroy(uint32_t /*task*/, uint32_t sem_id)
         if (legacy_sync()) return kKernSuccess;  // the pre-stage-2 answer
         return sem_bad_name("semaphore_destroy", sem_id, __builtin_return_address(0));
     }
-    if (!sem->legacy.load(std::memory_order_relaxed)) {
-        // Darwin releases the threads still waiting on a destroyed semaphore with KERN_TERMINATED.
-        sem->generation.fetch_add(1, std::memory_order_release);
-        if (const uint32_t n = sem->fsem.signal_all()) {
+    // Release both blocked waiters and callers that pinned the object just before destroy.
+    sem->generation.fetch_add(1, std::memory_order_release);
+    const uint32_t active = sem->use_state.load(std::memory_order_acquire);
+    if (sem->legacy.load(std::memory_order_relaxed)) {
+        for (uint32_t i = 0; i < active; ++i) sem_post(&sem->legacy_sem);
+    } else {
+        const uint32_t n = sem->fsem.signal_all();
+        for (uint32_t i = n; i < active; ++i) sem->fsem.signal();
+        if (n > 0) {
             static std::atomic<uint32_t> s_logs{0};
             if (s_logs.fetch_add(1, std::memory_order_relaxed) < 8) {
                 CYP_LOGW("CYP_THR", "semaphore_destroy(%u) caller=%p: %u thread(s) still waiting, released with "
@@ -1513,13 +1542,14 @@ extern "C" int darwin_mach_semaphore_destroy(uint32_t /*task*/, uint32_t sem_id)
             }
         }
     }
-    g_sem_free_objs.push_back(sem);  // not sem_destroy'ed: a racing waiter may still be inside sem_wait
+    g_sem_free_objs.push_back(sem);  // reused only when use_state == 0 and fsem.idle()
     g_sem_free_names.push_back(sem_id);
     return kKernSuccess;
 }
 
 extern "C" int darwin_mach_semaphore_signal(uint32_t sem_id) {
-    MachSemaphore* s = sem_lookup(sem_id);
+    SemUserGuard guard{sem_lookup_acquire(sem_id)};
+    MachSemaphore* s = guard.s;
     if (!s) return sem_bad_name("semaphore_signal", sem_id, __builtin_return_address(0));
     g_sem_signals.fetch_add(1, std::memory_order_relaxed);
     if (s->legacy.load(std::memory_order_relaxed)) {
@@ -1533,15 +1563,17 @@ extern "C" int darwin_mach_semaphore_signal(uint32_t sem_id) {
 // An interrupted wait (EINTR) is retried inside, never reported: Darwin answers KERN_ABORTED (14) there, and a retry
 // is the same as the signal handler having run just before the call.
 extern "C" int darwin_mach_semaphore_wait(uint32_t sem_id) {
-    MachSemaphore* s = sem_lookup(sem_id);
+    uint32_t gen = 0;
+    SemUserGuard guard{sem_lookup_acquire(sem_id, &gen)};
+    MachSemaphore* s = guard.s;
     if (!s) return sem_bad_name("semaphore_wait", sem_id, __builtin_return_address(0));
     g_sem_waits.fetch_add(1, std::memory_order_relaxed);
+    if (s->generation.load(std::memory_order_acquire) != gen) return kKernTerminated;
     if (s->legacy.load(std::memory_order_relaxed)) {
         while (sem_wait(&s->legacy_sem) != 0 && errno == EINTR) {}
-        return kKernSuccess;
+    } else {
+        s->fsem.wait();
     }
-    const uint32_t gen = s->generation.load(std::memory_order_acquire);
-    s->fsem.wait();
     return s->generation.load(std::memory_order_acquire) == gen ? kKernSuccess : kKernTerminated;
 }
 

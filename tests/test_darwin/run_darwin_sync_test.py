@@ -57,6 +57,7 @@ def build() -> Path:
         TEST_DIR / "darwin_sync_test.cpp",
         ROOT / "runtime" / "darwin" / "darwin_sync.cpp",
         ROOT / "runtime" / "darwin" / "darwin_threads.cpp",
+        ROOT / "runtime" / "core" / "device_info.cpp",
         ROOT / "runtime" / "core" / "logger.cpp",
     ]
     run([CLANGXX, TARGET, *CXXFLAGS, "-I", ROOT / "runtime", "-I", GTEST / "include", *sources, gtest_obj,

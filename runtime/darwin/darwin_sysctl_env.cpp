@@ -659,9 +659,8 @@ std::unordered_map<int, std::shared_ptr<KqState>> g_kq;
 
 std::shared_ptr<KqState> kq_state(int kq) {
     std::lock_guard lock(g_kq_mtx);
-    auto& s = g_kq[kq];
-    if (!s) s = std::make_shared<KqState>();
-    return s;
+    const auto it = g_kq.find(kq);
+    return it == g_kq.end() ? nullptr : it->second;
 }
 
 int64_t clock_ns(clockid_t c) {
@@ -818,6 +817,10 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
     std::vector<Kev> out;
     out.reserve(static_cast<size_t>(nevents));
     const std::shared_ptr<KqState> st = kq_state(kq);
+    if (!st) {
+        *darwin_errno_ptr() = kDarwinEBADF;
+        return -1;
+    }
     {
         std::lock_guard lock(st->mtx);
         for (int i = 0; i < nchanges; ++i) {
@@ -856,9 +859,15 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
             std::lock_guard lock(st->mtx);
             const int room = nevents - static_cast<int>(out.size());
             if (room > 0) {
-                std::vector<Kev> fired(static_cast<size_t>(room));
-                const int n = collect_fired_timers(*st, fired.data(), room);
-                out.insert(out.end(), fired.begin(), fired.begin() + n);
+                Kev stack_buf[64];
+                std::vector<Kev> heap_buf;
+                Kev* buf = stack_buf;
+                if (room > 64) {
+                    heap_buf.resize(static_cast<size_t>(room));
+                    buf = heap_buf.data();
+                }
+                const int n = collect_fired_timers(*st, buf, room);
+                out.insert(out.end(), buf, buf + n);
             }
             if (!out.empty() || !may_wait) break;
             next_in = next_timer_in(*st);
@@ -884,15 +893,21 @@ int kevent_common(const char* fn, int kq, const DarwinEv* changes, int nchanges,
 }  // namespace
 
 extern "C" int darwin_kqueue() {
-    int fd = epoll_create1(EPOLL_CLOEXEC);
+    const int fd = epoll_create1(EPOLL_CLOEXEC);
     if (fd < 0) {
         sync_darwin_errno_from_host();
         return fd;
     }
-    // The descriptor number may be a closed kqueue's: start without its timers.
+    std::lock_guard lock(g_kq_mtx);
+    g_kq.emplace(fd, std::make_shared<KqState>());
+    return fd;
+}
+
+int close_kqueue_fd(int fd) {
+    // Remove the old registration before another kqueue can register a reused descriptor.
     std::lock_guard lock(g_kq_mtx);
     g_kq.erase(fd);
-    return fd;
+    return ::close(fd);
 }
 
 extern "C" int darwin_kevent(

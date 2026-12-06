@@ -207,12 +207,15 @@ MarkerSettings read_marker_settings(const std::string& game_root, const std::str
         CYP_LOGW(kTag, "%s exists: args ring chunks are reused only %u presents after they were left (diagnostic)",
                  p.c_str(), m.args_ring_delay);
     }
-    // Khronos validation layer with synchronization validation (debug APK with the layer inside).
+    // Khronos validation layer (debug APK with the layer inside).
     if (const std::string p = marker("cyport_vk_validation"); file_exists(p)) {
         const std::string words = read_words(p, 64);
-        m.vk_validation = has_word(words, "core") ? "core" : "sync";
+        m.vk_validation = has_word(words, "gpu") ? "gpu" : has_word(words, "core") ? "core" : "sync";
         CYP_LOGW(kTag, "%s exists: Vulkan validation layer requested (%s checks; slow, diagnostic)", p.c_str(),
                  m.vk_validation.c_str());
+    }
+    if (const std::string p = marker("cyport_shader_dump"); file_exists(p)) {
+        m.shader_dump_tags = read_words(p, 1024);
     }
     if (const std::string p = marker("cyport_no_shader_pretranslate"); file_exists(p)) {
         m.no_shader_pretranslate = true;

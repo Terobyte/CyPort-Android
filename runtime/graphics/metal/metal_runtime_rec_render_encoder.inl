@@ -303,9 +303,11 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
         ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         ad.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         const VkImageLayout cur = layout_now(tex->vk_img);
-        ad.initialLayout = (ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD && cur != VK_IMAGE_LAYOUT_UNDEFINED)
-                               ? cur
-                               : VK_IMAGE_LAYOUT_UNDEFINED;
+        // Vulkan LOAD requires a defined initial layout. A fresh attachment has no contents to preserve.
+        if (cur == VK_IMAGE_LAYOUT_UNDEFINED && ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) {
+            ad.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        }
+        ad.initialLayout = ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD ? cur : VK_IMAGE_LAYOUT_UNDEFINED;
         ad.finalLayout = tex_home_layout(tex);
         crefs[i].attachment = static_cast<uint32_t>(ads.size());
         ads.push_back(ad);
@@ -331,9 +333,13 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
         ad.storeOp = !has_d ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (da ? ds_store_op(da->store_action) : VK_ATTACHMENT_STORE_OP_STORE);
         ad.stencilLoadOp = !has_s ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : (sa ? ds_load_op(sa->load_action) : VK_ATTACHMENT_LOAD_OP_LOAD);
         ad.stencilStoreOp = !has_s ? VK_ATTACHMENT_STORE_OP_DONT_CARE : (sa ? ds_store_op(sa->store_action) : VK_ATTACHMENT_STORE_OP_STORE);
-        const bool loads = ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
         const VkImageLayout cur = layout_now(ds_tex->vk_img);
-        ad.initialLayout = (loads && cur != VK_IMAGE_LAYOUT_UNDEFINED) ? cur : VK_IMAGE_LAYOUT_UNDEFINED;
+        if (cur == VK_IMAGE_LAYOUT_UNDEFINED) {
+            if (ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD) ad.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            if (ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD) ad.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        }
+        const bool loads = ad.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD || ad.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD;
+        ad.initialLayout = loads ? cur : VK_IMAGE_LAYOUT_UNDEFINED;
         ad.finalLayout = tex_home_layout(ds_tex);
         dref.attachment = static_cast<uint32_t>(ads.size());
         ads.push_back(ad);
@@ -350,51 +356,13 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
     sub.colorAttachmentCount = n_color;
     sub.pColorAttachments = n_color ? crefs : nullptr;
     sub.pDepthStencilAttachment = sig.ds != VK_FORMAT_UNDEFINED ? &dref : nullptr;
-    // Explicit external dependencies: order this pass against earlier attachment writes / shader / transfer
-    // work (and the swapchain acquire wait at COLOR_ATTACHMENT_OUTPUT), and make its attachment writes
-    // visible to later sampling, loads and copies. The implicit defaults (TOP/BOTTOM, no access)
-    // do not cover pass->pass LOAD chains or render-to-texture->sample.
-    constexpr VkPipelineStageFlags kDsStages =
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    VkSubpassDependency deps[2]{};
-    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
-    deps[0].dstSubpass = 0;
-    // Vertex shaders write too (storage buffers): an earlier pass's vertex-shader writes are a source, and data
-    // written before the pass may be read here as vertices, indices, indirect arguments or uniforms (until 0.1.214
-    // neither was ordered; docs/runtime-audit.md, R7). The masks are the same for every pass, so the render pass cache
-    // key (formats, load/store ops, layouts) still tells passes apart.
-    deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                           VK_PIPELINE_STAGE_TRANSFER_BIT | kDsStages;
-    deps[0].dstStageMask = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
-                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | kDsStages;
-    deps[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    deps[0].dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
-                            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
-                            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    deps[1].srcSubpass = 0;
-    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
-    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | kDsStages;
-    deps[1].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
-                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                           VK_PIPELINE_STAGE_TRANSFER_BIT | kDsStages;
-    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-    deps[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT |
-                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
-
     VkRenderPassCreateInfo rpci{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpci.attachmentCount = static_cast<uint32_t>(ads.size());
     rpci.pAttachments = ads.data();
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
-    rpci.dependencyCount = 2;
-    rpci.pDependencies = deps;
+    rpci.dependencyCount = static_cast<uint32_t>(kRenderPassDependencies.size());
+    rpci.pDependencies = kRenderPassDependencies.data();
     // Both regular render targets and swapchain targets use the render pass / framebuffer caches.
     // Swapchain framebuffers are purged from g_fb_cache in purge_swapchain_fb_cache_locked() before
     // swapchain recreation/teardown. A miss creates the object outside g_rp_fb_mtx; when another thread inserted the
@@ -589,6 +557,14 @@ void enc_bind_pso_pipeline(CypMTLRenderCommandEncoder* enc, CypMTLRenderPipeline
 void enc_set_pso(CypMTLRenderCommandEncoder* enc, objc::SEL, CypMTLRenderPipelineState* pso) {
     if (!enc || !enc->cmd_buf || !pso) return;
     enc->active_pso = pso;
+    if (!g_debug_opts.shader_dump_tags.empty()) {
+        const std::string_view tags = g_debug_opts.shader_dump_tags;
+        for (auto* fn : {pso->vertex_fn, pso->fragment_fn}) {
+            if (!fn || !fn->trace_tag[0] || tags.find(fn->trace_tag) == std::string_view::npos) continue;
+            std::lock_guard lock(g_dump_mtx);
+            dump_function_locked(fn, "cyport_shader_dump");
+        }
+    }
     // The pass description (PSO list) is only read for GPU-profiled command buffers and frame-probe passes.
     const bool want_pass_desc = enc->probe_pass || bc_wanted(enc->cmd_buf);
     // Read first (no write while unchanged): parallel sub-encoders of one command buffer share this line.

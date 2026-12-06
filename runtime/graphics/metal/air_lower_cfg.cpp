@@ -467,12 +467,21 @@ void AirLowering::lower_phi(const AirInst& inst) {
         multi_ptrs[inst.val_idx] = std::move(m);
         return;
     }
+    bool is_phys = inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Pointer;
+    for (const auto& in : inst.phi_incoming) {
+        if (in.first >= 0 && static_cast<size_t>(in.first) < mod.values.size() &&
+            mod.values[static_cast<uint32_t>(in.first)].is_physical_ptr) {
+            is_phys = true;
+            break;
+        }
+    }
     if (struct_cfg) {
         const uint32_t ty = struct_phi_type[inst.val_idx];
         const uint32_t res = spv.alloc_id();
         spv.emit_op(61 /* OpLoad */, {ty, res, struct_phi_var[inst.val_idx]});
         mod.values[inst.val_idx].spv_id = res;
         mod.values[inst.val_idx].spv_type = ty;
+        mod.values[inst.val_idx].is_physical_ptr = is_phys;
         return;
     }
     uint32_t rt = map_type(inst.explicit_type);
@@ -486,6 +495,7 @@ void AirLowering::lower_phi(const AirInst& inst) {
     pending_phis.push_back(std::move(pp));
     mod.values[inst.val_idx].spv_id = res;
     mod.values[inst.val_idx].spv_type = rt;
+    mod.values[inst.val_idx].is_physical_ptr = is_phys;
 }
 
 void AirLowering::lower_switch(const AirInst& /*inst*/, uint32_t rc) {

@@ -440,8 +440,11 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     if (sub_res != VK_SUCCESS) {
         g_submit_failed.store(true, std::memory_order_release);  // before enqueue_completion below (R6)
         static std::atomic<uint64_t> s_submit_fail{0};
-        uint64_t nfail = s_submit_fail.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (nfail == 1) {
+        const uint64_t nfail = s_submit_fail.fetch_add(1, std::memory_order_relaxed) + 1;
+        // Some drivers report another error before their first DEVICE_LOST. Still shut down on that first loss.
+        const bool first_device_loss = sub_res == VK_ERROR_DEVICE_LOST &&
+                                       !g_gpu_device_lost.exchange(true, std::memory_order_relaxed);
+        if (nfail == 1 || first_device_loss) {
             CYP_LOGE(kTag, "vkQueueSubmit failed: %d%s at frame %llu (pipelines created=%llu). A GPU fault in an "
                      "EARLIER submission is the usual cause; nothing will render from here on.",
                      static_cast<int>(sub_res), sub_res == VK_ERROR_DEVICE_LOST ? " (DEVICE_LOST)" : "",
@@ -449,8 +452,7 @@ void cb_submit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
                      static_cast<unsigned long long>(g_pipelines_created.load(std::memory_order_relaxed)));
             dump_recent_submits();
             dump_breadcrumbs();
-            if (sub_res == VK_ERROR_DEVICE_LOST && g_vk) {
-                g_gpu_device_lost.store(true, std::memory_order_relaxed);
+            if (first_device_loss && g_vk) {
                 const std::vector<uint64_t> fault_addrs = g_vk->log_device_fault();
                 std::vector<uint64_t> wild;
                 for (uint64_t a : fault_addrs) {

@@ -76,7 +76,7 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
     // Khronos validation layer, bundled only in debug APKs (tools/build_apk.py --validation-layer), with
     // synchronization validation: hazards between passes, copies and dispatches that lack a barrier. "sync" turns the
     // other checks off (they would flood the log about the bindless design and cost more time); "core" keeps them.
-    // Accesses through buffer device addresses (argument buffers) are invisible to it.
+    // "gpu" checks selected depth-pass vertex shaders and indirect arguments on the GPU.
     const char* val_mode = std::getenv("CYPORT_VK_VALIDATION");
     const char* kValLayer = "VK_LAYER_KHRONOS_validation";
     std::vector<const char*> exts_val;
@@ -85,8 +85,22 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
         VK_VALIDATION_FEATURE_DISABLE_CORE_CHECKS_EXT, VK_VALIDATION_FEATURE_DISABLE_SHADERS_EXT,
         VK_VALIDATION_FEATURE_DISABLE_THREAD_SAFETY_EXT, VK_VALIDATION_FEATURE_DISABLE_API_PARAMETERS_EXT,
         VK_VALIDATION_FEATURE_DISABLE_OBJECT_LIFETIMES_EXT};
+    const bool val_gpu = val_mode && std::strcmp(val_mode, "gpu") == 0;
+    const VkBool32 on = VK_TRUE;
+    const VkBool32 off = VK_FALSE;
+    const VkLayerSettingEXT gpu_settings[] = {
+        {kValLayer, "gpuav_enable", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &on},
+        {kValLayer, "gpuav_select_instrumented_shaders", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &on},
+        {kValLayer, "gpuav_shared_memory_data_race", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &off},
+        {kValLayer, "gpuav_shader_sanitizer", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &off},
+        {kValLayer, "gpuav_descriptor_checks", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &off},
+        {kValLayer, "gpuav_post_process_descriptor_indexing", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &off},
+    };
+    VkLayerSettingsCreateInfoEXT layer_settings{VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT};
+    layer_settings.settingCount = static_cast<uint32_t>(std::size(gpu_settings));
+    layer_settings.pSettings = gpu_settings;
     VkValidationFeaturesEXT val_features{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
-    val_features.enabledValidationFeatureCount = 1;
+    val_features.enabledValidationFeatureCount = val_gpu ? 0u : 1u;
     val_features.pEnabledValidationFeatures = val_enable;
     const bool val_core = val_mode && std::strcmp(val_mode, "core") == 0;
     val_features.disabledValidationFeatureCount = val_core ? 0u : static_cast<uint32_t>(std::size(val_disable));
@@ -98,6 +112,7 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
         ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
         ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
         validation_ = false;
+        gpu_validation_ = false;
         if (!val_mode || !vkGetInstanceProcAddr) return;
         auto enum_layers = reinterpret_cast<PFN_vkEnumerateInstanceLayerProperties>(
             vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties"));
@@ -124,24 +139,34 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
             return;
         }
         bool debug_utils = false;
+        bool has_layer_settings = false;
         if (enum_exts && enum_exts(kValLayer, &n, nullptr) == VK_SUCCESS && n) {
             std::vector<VkExtensionProperties> le(n);
             enum_exts(kValLayer, &n, le.data());
             for (uint32_t i = 0; i < n; ++i) {
                 debug_utils = debug_utils || std::strcmp(le[i].extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0;
+                has_layer_settings = has_layer_settings ||
+                                     std::strcmp(le[i].extensionName, VK_EXT_LAYER_SETTINGS_EXTENSION_NAME) == 0;
             }
+        }
+        if (val_gpu && !has_layer_settings) {
+            CYP_LOGE(kTag, "GPU-assisted validation needs VK_EXT_layer_settings on the %s loader", label);
+            return;
         }
         exts_val = inst_exts;
         if (debug_utils) exts_val.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
         exts_val.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+        if (val_gpu) exts_val.push_back(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME);
         ici.enabledExtensionCount = static_cast<uint32_t>(exts_val.size());
         ici.ppEnabledExtensionNames = exts_val.data();
         ici.enabledLayerCount = 1;
         ici.ppEnabledLayerNames = &kValLayer;
-        ici.pNext = &val_features;
+        layer_settings.pNext = &val_features;
+        ici.pNext = val_gpu ? static_cast<const void*>(&layer_settings) : &val_features;
         validation_ = debug_utils;
+        gpu_validation_ = val_gpu;
         CYP_LOGW(kTag, "Validation layer %s ON (%s checks, %s loader): messages are logged as CYP_VKVAL%s", kValLayer,
-                 val_core ? "core + synchronization" : "synchronization only", label,
+                 val_gpu ? "GPU-assisted" : val_core ? "core + synchronization" : "synchronization only", label,
                  debug_utils ? "" : " - NOT: the layer has no VK_EXT_debug_utils, it reports to logcat only");
     };
 
@@ -158,6 +183,7 @@ bool VkContext::create_instance(const std::vector<const char*>& inst_exts, const
             ici.enabledExtensionCount = static_cast<uint32_t>(inst_exts.size());
             ici.ppEnabledExtensionNames = inst_exts.empty() ? nullptr : inst_exts.data();
             validation_ = false;
+            gpu_validation_ = false;
             r = vkCreateInstance(&ici, nullptr, &instance_);
         }
         if (r != VK_SUCCESS) {
@@ -635,7 +661,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     // Constant buffers through push-descriptor UBOs (metal_shaders.hpp kUboSet; default since 0.1.279), on Qualcomm's
     // proprietary driver only. Needs VK_KHR_push_descriptor, std430 / scalar uniform blocks (uint arrays of stride 4),
     // 64 KiB per binding and an offset alignment the runtime's 256-byte rounding satisfies.
-    if (ubo_cbuffers_requested_) {
+    const bool qcom_adreno830 = driver_is_qualcomm_ && device::gpu_model_code() == 0x830;
+    if (ubo_cbuffers_requested_ && qcom_adreno830) {
+        CYP_LOGI(kTag, "Adreno 830: testing physical addresses for constant buffers");
+    }
+    if (ubo_cbuffers_requested_ && !qcom_adreno830) {
         const bool pd_ext = avail_set.count(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME) != 0;
         const bool layout_ok = vk12.uniformBufferStandardLayout == VK_TRUE || vk12.scalarBlockLayout == VK_TRUE;
         const bool range_ok = props.limits.maxUniformBufferRange >= 65536u &&
@@ -655,7 +685,7 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     }
     VkPhysicalDeviceShaderModuleIdentifierFeaturesEXT en_smi{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MODULE_IDENTIFIER_FEATURES_EXT};
-    if (smi_ext && smi_feat.shaderModuleIdentifier && has_cache_control_ && module_ids_requested_) {
+    if (smi_ext && smi_feat.shaderModuleIdentifier && has_cache_control_ && module_ids_requested_ && !gpu_validation_) {
         en_smi.shaderModuleIdentifier = VK_TRUE;
         *enable_tail = &en_smi;
         enable_tail = &en_smi.pNext;

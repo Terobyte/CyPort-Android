@@ -61,7 +61,8 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
     const uint32_t nb = static_cast<uint32_t>(terms.size());
     std::vector<SCtx> sctx;
     auto br_to = [&](uint32_t target, bool to_loop, bool flag_set) {
-        if (!to_loop && sctx.size() >= 2 && sctx.back().kind == Op::IfBegin && sctx.back().sel &&
+        if (!to_loop && sctx.size() >= 2 &&
+            (sctx.back().kind == Op::IfBegin || sctx.back().kind == Op::SwitchBegin) && sctx.back().sel &&
             sctx[sctx.size() - 2].node == target) {
             if (flag_set && L.err.empty()) L.err = "selection merge reached from a dispatch";
             L.emit({Ins::Br, sctx.back().merge});
@@ -194,7 +195,12 @@ bool lower(const std::vector<BlockTerm>& terms, const std::vector<PlanItem>& pla
             case Op::SwitchBegin: {
                 SCtx c;
                 c.kind = Op::SwitchBegin;
-                c.merge = L.new_label();
+                if (!sctx.empty() && sctx.back().sel && sctx.back().kind == Op::BlockBegin) {
+                    c.sel = true;
+                    c.merge = sctx.back().merge;
+                } else {
+                    c.merge = L.new_label();
+                }
                 for (size_t k = 0; k < it.targets.size(); ++k) c.lbls.push_back(L.new_label());
                 std::vector<uint32_t> by_succ;  // label per AIR successor index
                 for (uint32_t s : terms[it.a].succ) {

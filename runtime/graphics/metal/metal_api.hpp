@@ -54,6 +54,7 @@ struct MetalDebugOptions {
     std::string dump_dir;
     // Additionally dump AIR bitcode of every function whose AIR->SPIR-V lowering fell back to a stub.
     bool dump_all_fallback_air = false;
+    std::string shader_dump_tags;
     // In swapchain passes, draws whose fragment shader is a fallback stub use a fullscreen-triangle
     // vertex stub instead of the real vertex shader. Expected result: magenta screen when the
     // swapchain/present path works (isolates "present broken" vs "vertex shader broken").

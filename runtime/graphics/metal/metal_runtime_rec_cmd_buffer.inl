@@ -197,8 +197,10 @@ VkPipeline resolve_pso_pipeline(CypMTLRenderCommandEncoder* enc, CypMTLRenderPip
     if (!pso) return VK_NULL_HANDLE;
     // Static depth clamp: the encoder's setDepthClipMode: picks the pipeline (enc_bind_pso_pipeline runs again when it
     // changes). Drivers with the dynamic state never get here with clamp set.
+    const RtSignature& sig = enc->active_render_pass != VK_NULL_HANDLE ? enc->active_sig : pso->sig;
     const bool clamp = g_static_depth_clamp && enc->raster.depth_clip_mode == 1 && pso->rasterization_enabled &&
-                       g_depth_clamp_allowed.load(std::memory_order_relaxed);
+                       g_depth_clamp_allowed.load(std::memory_order_relaxed) &&
+                       !(g_skip_static_clamp_in_depth_passes && vk_format_has_depth(sig.ds) && sig.color_count() == 0);
     if (enc->is_swapchain_pass) {
         note_swapchain_pso(pso);
         CypMTLFunction* fs = valid_fn(pso->fragment_fn);

@@ -608,31 +608,63 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
     if (now_ns - g_log_ns >= kLogNs) log_window(now_ns);
 }
 
-float thermal_headroom() {
-    using AcquireFn = void* (*)();
-    using HeadroomFn = float (*)(void*, int);
-    static std::mutex s_mtx;
-    static bool s_init = false;
-    static void* s_mgr = nullptr;
-    static HeadroomFn s_fn = nullptr;
-    static int64_t s_last_ns = 0;
-    static float s_last = NAN;
-    std::lock_guard lk(s_mtx);
-    if (!s_init) {
-        s_init = true;
-        if (void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL)) {
-            auto acq = reinterpret_cast<AcquireFn>(dlsym(lib, "AThermal_acquireManager"));
-            s_fn = reinterpret_cast<HeadroomFn>(dlsym(lib, "AThermal_getThermalHeadroom"));
-            if (acq && s_fn) s_mgr = acq();
+class ThermalPoller {
+public:
+    ThermalPoller() : worker_([this]() { run(); }) {}
+    ~ThermalPoller() {
+        {
+            std::lock_guard lk(mtx_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+    ThermalPoller(const ThermalPoller&) = delete;
+    ThermalPoller& operator=(const ThermalPoller&) = delete;
+
+    float read() noexcept {
+        queried_.store(true, std::memory_order_relaxed);
+        return headroom_.load(std::memory_order_relaxed);
+    }
+
+private:
+    void run() {
+        using AcquireFn = void* (*)();
+        using HeadroomFn = float (*)(void*, int);
+        void* lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return;
+        auto acq = reinterpret_cast<AcquireFn>(dlsym(lib, "AThermal_acquireManager"));
+        auto fn = reinterpret_cast<HeadroomFn>(dlsym(lib, "AThermal_getThermalHeadroom"));
+        void* mgr = (acq && fn) ? acq() : nullptr;
+        if (!mgr || !fn) return;
+
+        int active_ticks = 15;
+        for (;;) {
+            if (queried_.exchange(false, std::memory_order_relaxed)) {
+                active_ticks = 15;
+            }
+            if (active_ticks > 0) {
+                --active_ticks;
+                headroom_.store(fn(mgr, 10), std::memory_order_relaxed);
+            }
+            std::unique_lock lk(mtx_);
+            if (cv_.wait_for(lk, std::chrono::seconds(1), [this]() { return stop_; })) {
+                break;
+            }
         }
     }
-    if (!s_mgr || !s_fn) return NAN;
-    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                            std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (s_last_ns != 0 && now - s_last_ns < 1'000'000'000) return s_last;
-    s_last_ns = now;
-    s_last = s_fn(s_mgr, 10);
-    return s_last;
+
+    std::atomic<float> headroom_{NAN};
+    std::atomic<bool> queried_{true};
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    bool stop_ = false;
+    std::thread worker_;
+};
+
+float thermal_headroom() {
+    static ThermalPoller s_poller;
+    return s_poller.read();
 }
 
 }  // namespace cyport::gfx::vk::perf_hint

@@ -1869,6 +1869,7 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
         mdo.dump_dir = stem + "_shaders";
     }
     mdo.dump_all_fallback_air = cfg.shader_debug;
+    mdo.shader_dump_tags = m.shader_dump_tags;
     mdo.swap_fullscreen_debug_vs = cfg.shader_debug;
     mdo.perf_diagnostics = cfg.perf_diagnostics;
     apply_ab_switches(cfg, mdo);

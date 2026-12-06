@@ -306,8 +306,55 @@ void psolib_record_graphics(CypMTLFunction* vs, CypMTLFunction* fs, bool raster,
     psolib_add_state_locked(state);
 }
 
-// Render pass used to create pipelines for a signature (render-pass compatibility only looks at formats and
-// sample counts, so it also serves every real pass with the same signature). Cached for the process lifetime.
+// A pipeline and the render pass that uses it must agree on subpass dependencies.
+constexpr auto kRenderPassDependencies = [] {
+    // Explicit external dependencies: order this pass against earlier attachment writes / shader / transfer
+    // work (and the swapchain acquire wait at COLOR_ATTACHMENT_OUTPUT), and make its attachment writes
+    // visible to later sampling, loads and copies. The implicit defaults (TOP/BOTTOM, no access)
+    // do not cover pass->pass LOAD chains or render-to-texture->sample.
+    constexpr VkPipelineStageFlags kDsStages =
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    std::array<VkSubpassDependency, 2> deps{};
+    deps[0].srcSubpass = VK_SUBPASS_EXTERNAL;
+    deps[0].dstSubpass = 0;
+    // Vertex shaders write too (storage buffers): an earlier pass's vertex-shader writes are a source, and data
+    // written before the pass may be read here as vertices, indices, indirect arguments or uniforms (until 0.1.214
+    // neither was ordered; docs/runtime-audit.md, R7). The masks are the same for every pass, so the render pass cache
+    // key (formats, load/store ops, layouts) still tells passes apart.
+    deps[0].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT | kDsStages;
+    deps[0].dstStageMask = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | kDsStages;
+    deps[0].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[0].dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+                            VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[1].srcSubpass = 0;
+    deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
+    deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+                           VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | kDsStages;
+    deps[1].dstStageMask = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
+                           VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                           VK_PIPELINE_STAGE_TRANSFER_BIT | kDsStages;
+    deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    deps[1].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+                            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                            VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    return deps;
+}();
+
+// The pipeline creation pass uses the same attachment signature and dependencies as the recording pass.
+// Cached for the process lifetime.
 std::mutex g_compat_rp_mtx;
 std::map<std::array<uint32_t, kMaxColorAttachments + 1>, VkRenderPass> g_compat_rps;
 VkRenderPass compat_render_pass(const RtSignature& sig) {
@@ -356,6 +403,8 @@ VkRenderPass compat_render_pass(const RtSignature& sig) {
     rpci.pAttachments = atts.data();
     rpci.subpassCount = 1;
     rpci.pSubpasses = &sub;
+    rpci.dependencyCount = static_cast<uint32_t>(kRenderPassDependencies.size());
+    rpci.pDependencies = kRenderPassDependencies.data();
     VkRenderPass rp = VK_NULL_HANDLE;
     if (vkCreateRenderPass(g_vk->device(), &rpci, nullptr, &rp) != VK_SUCCESS) rp = VK_NULL_HANDLE;
     g_compat_rps.emplace(key, rp);
@@ -499,10 +548,21 @@ VkPipeline compile_graphics_pipeline_for_rp(
     // by_id: the game's stages are named by module identifier (fn_stage_by_identifier) with
     // FAIL_ON_PIPELINE_COMPILE_REQUIRED; *id_miss = the cache did not have the pipeline (the caller compiles again
     // without by_id). Not used for stub stages and the experiments.
+    // Instrument the depth-only vertex shaders shared by the Odin 3 fault traces. Instrumenting all stages
+    // overloads the GPU before the save loads.
+    constexpr std::string_view kOdinShadowCandidates[] = {
+        "vs:55c85a420400", "vs:bbac986f9449", "vs:bc1db98c91b1", "vs:f9fa65f9d5b3", "vs:fc4326ae0cdb"};
+    const bool instrument_vs = g_vk->gpu_validation() && vk_format_has_depth(sig.ds) && sig.color_count() == 0 &&
+                               vs_fn && std::find(std::begin(kOdinShadowCandidates), std::end(kOdinShadowCandidates),
+                                                  std::string_view(vs_fn->trace_tag)) != std::end(kOdinShadowCandidates);
     bool id_miss = false;
     auto build_with_stages = [&](bool force_stub, bool by_id = false) -> VkPipeline {
         std::vector<VkShaderModule> temp_modules;
         VkPipelineShaderStageModuleIdentifierCreateInfoEXT vs_idci{}, fs_idci{};
+        const VkValidationFeatureEnableEXT enable_gpu = VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT;
+        VkValidationFeaturesEXT instrument{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+        instrument.enabledValidationFeatureCount = 1;
+        instrument.pEnabledValidationFeatures = &enable_gpu;
         std::vector<VkPipelineShaderStageCreateInfo> stages;
         bool has_vs = false;
         if (!force_stub && debug_fullscreen_vs) {
@@ -559,6 +619,11 @@ VkPipeline compile_graphics_pipeline_for_rp(
             s.module = vs_game;
             s.pName = "main";
             if (vs_by_id) fn_stage_by_identifier(vs_fn, s, vs_idci);
+            if (instrument_vs && vs_game != VK_NULL_HANDLE) {
+                s.pNext = &instrument;
+                CYP_LOGI(kTag, "GPU-AV depth vertex shader %s module %p", vs_fn->trace_tag,
+                         reinterpret_cast<void*>(vs_game));
+            }
             stages.push_back(s);
             has_vs = true;
         }

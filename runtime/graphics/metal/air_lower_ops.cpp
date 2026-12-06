@@ -467,8 +467,12 @@ void AirLowering::lower_select(const AirInst& inst) {
     uint32_t rt = map_type(inst.explicit_type);
     uint32_t res = spv.alloc_id();
     spv.emit_op(169 /* OpSelect */, {rt, res, cond, tv, fv});
-    mod.values[inst.val_idx].spv_id = res;
-    mod.values[inst.val_idx].spv_type = rt;
+    auto& result = mod.values[inst.val_idx];
+    result.spv_id = res;
+    result.spv_type = rt;
+    result.is_physical_ptr =
+        (inst.explicit_type < mod.types.size() && mod.types[inst.explicit_type].kind == AirType::Pointer) ||
+        mod.values[inst.args[0]].is_physical_ptr || mod.values[inst.args[1]].is_physical_ptr;
 }
 
 void AirLowering::lower_extractelement(const AirInst& inst) {

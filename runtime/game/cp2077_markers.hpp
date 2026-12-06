@@ -47,9 +47,10 @@ struct MarkerSettings {
     bool raw_galaxy = false;        // cyport_raw_galaxy: guest libGalaxy.dylib instead of the offline GOG shim
     bool turnip_gmem = false;       // cyport_turnip_gmem: Turnip chooses GMEM / sysmem itself (no TU_DEBUG sysmem)
     uint32_t args_ring_delay = 0;   // cyport_args_ring_delay [N]: args ring chunks idle N presents before reuse (16)
-    // cyport_vk_validation: Khronos validation layer (debug APK only) with synchronization validation; the word
-    // "core" adds the core checks. Passed to the Vulkan context as CYPORT_VK_VALIDATION=sync|core.
+    // cyport_vk_validation: Khronos validation layer (debug APK only). "core" adds core checks to
+    // synchronization validation. "gpu" checks runtime shader and indirect argument accesses instead.
     std::string vk_validation;
+    std::string shader_dump_tags;  // cyport_shader_dump: trace tags of render shaders to dump
     // cyport_no_shader_pretranslate: no background translation of the game's whole shader caches (0.1.292).
     bool no_shader_pretranslate = false;
 

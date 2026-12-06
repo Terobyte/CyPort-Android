@@ -485,7 +485,7 @@ struct CypMTLCommandBuffer : objc::ObjcObject {
     // while listed here) that recording targets of this command buffer took blocks from (the command buffer itself and
     // its parallel sub-encoders): one reference each (ArgsChunk::open), dropped once this command buffer has its
     // submission number or dies uncommitted (args_release_refs). Guarded by g_bindless_mtx.
-    static constexpr uint32_t kArgsRefs = 8;
+    static constexpr uint32_t kArgsRefs = 16;  // also the maximum number of live ring chunks
     VkBuffer args_refs[kArgsRefs]{};
     uint32_t args_ref_n = 0;
     // GPU fault trace (trace_cb): the shaders bound, appended here instead of in a map under g_trace_mtx. trace_busy

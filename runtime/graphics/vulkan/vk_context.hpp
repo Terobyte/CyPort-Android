@@ -343,6 +343,7 @@ public:
     // The driver the runtime was developed against (Mesa Turnip). Used only to leave its shaders exactly as they
     // are where another driver needs something requested explicitly.
     bool is_mesa_turnip() const { return driver_is_turnip_; }
+    bool gpu_validation() const { return gpu_validation_; }
     bool is_qualcomm_driver() const { return driver_is_qualcomm_; }
     // Constant buffers as UBOs is on (requested, Qualcomm's driver, every feature present); buffers with uniform usage
     // are then 256-byte aligned.
@@ -406,6 +407,7 @@ private:
     // Validation layer (CYPORT_VK_VALIDATION, diagnostic): its messages go to the log as CYP_VKVAL.
     void install_validation_messenger();
     bool validation_ = false;
+    bool gpu_validation_ = false;
     VkDebugUtilsMessengerEXT val_messenger_ = VK_NULL_HANDLE;
 
     std::string driver_label_;

@@ -25,7 +25,7 @@ namespace {
 
 std::mutex g_log_mutex;
 LogSinkFn g_custom_sink = nullptr;
-LogLevel g_min_level = LogLevel::Info;
+std::atomic<LogLevel> g_min_level{LogLevel::Info};
 std::atomic<int> g_log_fd{-1};
 bool g_also_logcat = true;
 
@@ -196,7 +196,7 @@ void set_log_sink(LogSinkFn sink) {
 
 void set_min_log_level(LogLevel level) {
     std::lock_guard lock(g_log_mutex);
-    g_min_level = level;
+    g_min_level.store(level, std::memory_order_relaxed);
 }
 
 bool enable_file_logging(const char* file_path, bool also_logcat) {
@@ -254,7 +254,7 @@ size_t get_recent_log_lines(char* out, size_t cap, int max_lines) {
 }
 
 void log_msg(LogLevel level, const char* tag, const char* fmt, ...) {
-    if (static_cast<int>(level) < static_cast<int>(g_min_level)) {
+    if (static_cast<int>(level) < static_cast<int>(g_min_level.load(std::memory_order_relaxed))) {
         return;
     }
     char buf[2048];

@@ -681,6 +681,7 @@ void LoadedImage::run_initializers() {
     for (const char* seg_name : {"__DATA_CONST", "__DATA"}) {
         if (const auto* sec = parsed.find_section(seg_name, "__mod_init_func")) {
             auto* fns = reinterpret_cast<uintptr_t*>(vm_to_host(sec->addr));
+            if (!fns || (sec->size > 0 && !vm_to_host(sec->addr + sec->size - 1))) continue;
             size_t count = sec->size / sizeof(uintptr_t);
             for (size_t i = 0; i < count; ++i) {
                 if (fns[i] != 0) {
@@ -695,12 +696,14 @@ void LoadedImage::run_initializers() {
     // 2. __init_offsets (32-bit offsets from image base, used on modern ARM64 macOS)
     if (const auto* sec = parsed.find_section("__TEXT", "__init_offsets")) {
         auto* offs = reinterpret_cast<const uint32_t*>(vm_to_host(sec->addr));
-        size_t count = sec->size / sizeof(uint32_t);
-        for (size_t i = 0; i < count; ++i) {
-            if (offs[i] != 0) {
-                const char* empty_args[] = {parsed.path.c_str(), nullptr};
-                const char* empty_env[] = {nullptr};
-                reinterpret_cast<InitFn>(base + offs[i])(1, empty_args, empty_env, empty_env);
+        if (offs && (sec->size == 0 || vm_to_host(sec->addr + sec->size - 1))) {
+            size_t count = sec->size / sizeof(uint32_t);
+            for (size_t i = 0; i < count; ++i) {
+                if (offs[i] != 0) {
+                    const char* empty_args[] = {parsed.path.c_str(), nullptr};
+                    const char* empty_env[] = {nullptr};
+                    reinterpret_cast<InitFn>(base + offs[i])(1, empty_args, empty_env, empty_env);
+                }
             }
         }
     }

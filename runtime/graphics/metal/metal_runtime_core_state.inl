@@ -821,6 +821,7 @@ std::atomic<bool> g_depth_clamp_allowed{true};
 // builds it too. Up to 0.1.233 such drivers dropped the request and clipped what lies beyond the depth range (the user
 // saw broken lighting in the benchmark's bar on that driver). Set by init_dynamic_topology.
 bool g_static_depth_clamp = false;
+bool g_skip_static_clamp_in_depth_passes = false;
 std::atomic<uint64_t> g_clamp_variants_built{0};
 
 void init_dynamic_topology() {
@@ -846,6 +847,12 @@ void init_dynamic_topology() {
                       g_dyn_ds.depth_bias_enable;
     }
     g_static_depth_clamp = !g_dyn_ds.depth_clamp_enable && g_vk->depth_clamp_enabled();
+    // Qualcomm Adreno 830 repeatedly lost the Vulkan device in depth-only passes using static-clamp variants.
+    g_skip_static_clamp_in_depth_passes =
+        g_static_depth_clamp && g_vk->is_qualcomm_driver() && device::gpu_model_code() == 0x830;
+    if (g_skip_static_clamp_in_depth_passes) {
+        CYP_LOGW(kTag, "Adreno 830: static depth clamp bypass enabled for depth-only render passes");
+    }
     CYP_LOGI(kTag, "Dynamic depth/stencil/cull state: %s (depthClampDyn=%s)",
              g_dyn_ds.ok ? "on" : "OFF (depth test, stencil and culling disabled)",
              g_dyn_ds.depth_clamp_enable ? "on"

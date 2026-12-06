@@ -586,12 +586,12 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
             std::lock_guard lock(g_bindless_mtx);
             chunks = g_args_chunks.size();
         }
-        CYP_LOGI(kTag, "Args ring check (run): %llu chunk reuses checked, %llu RACES (reused before the GPU finished "
-                 "a command buffer that wrote into it), %llu copies without a chunk reference | %zu chunks | reuse "
+        CYP_LOGI(kTag, "Args ring check (run): %llu chunk reuses checked, %llu unsafe reuses refused, "
+                 "%llu requests refused without a command buffer | %zu chunks | reuse "
                  "delay %llu presents",
                  static_cast<unsigned long long>(g_args_reuses.load(std::memory_order_relaxed)),
                  static_cast<unsigned long long>(g_args_reuse_races.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_args_unref_copies.load(std::memory_order_relaxed)), chunks,
+                 static_cast<unsigned long long>(g_args_unowned_requests.load(std::memory_order_relaxed)), chunks,
                  static_cast<unsigned long long>(g_args_delay_frames.load(std::memory_order_relaxed)));
     }
 

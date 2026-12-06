@@ -713,8 +713,10 @@ extern "C" int darwin_open(const char* path, int oflag, ...) {
     return darwin_open_mode(path, oflag, mode);
 }
 
+int close_kqueue_fd(int fd);
+
 extern "C" int darwin_close(int fd) {
-    int r = ::close(fd);
+    int r = close_kqueue_fd(fd);
     if (r < 0) sync_darwin_errno_from_host();
     return r;
 }
@@ -980,7 +982,12 @@ extern "C" int darwin_fcntl_arg(int fd, int cmd, intptr_t arg) {
             return df;
         }
         case 4: /* F_SETFL */ {
-            int lf = 0;
+            int lf = ::fcntl(fd, F_GETFL);
+            if (lf < 0) {
+                sync_darwin_errno_from_host();
+                return -1;
+            }
+            lf &= ~(O_NONBLOCK | O_APPEND);
             if (arg & kDarwinONonblock) lf |= O_NONBLOCK;
             if (arg & kDarwinOAppend) lf |= O_APPEND;
             int r = ::fcntl(fd, F_SETFL, lf);
@@ -1159,7 +1166,9 @@ extern "C" int darwin_readdir_r(void* raw_dir, DarwinDirent* entry, DarwinDirent
     auto* d = darwin_readdir(raw_dir);
     if (!d) {
         *result = nullptr;
-        return 0;
+        const auto* wrap = static_cast<const DarwinDirWrapper*>(raw_dir);
+        if (!wrap || !wrap->host_dir) return kDarwinEBADF;
+        return errno ? linux_errno_to_darwin(errno) : 0;
     }
     std::memcpy(entry, d, sizeof(DarwinDirent));
     *result = entry;
