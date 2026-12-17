@@ -1,15 +1,49 @@
 <p align="center">
-  <img src="android-app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="CyPort-Android icon">
+  <img src="android-app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="128" alt="OdinPunk icon">
 </p>
 
-<h1 align="center">CyPort-Android</h1>
+<h1 align="center">OdinPunk</h1>
 
 <p align="center">
-  Runs the <b>macOS (Apple silicon) build of Cyberpunk 2077</b> natively on Android ARM64 phones,<br>
-  with no CPU emulation and no virtual machine.
+  <b>Cyberpunk 2077 running natively on the AYN Odin 3</b>, tuned to get everything out of the Snapdragon 8 Elite.<br>
+  A fork of <a href="https://github.com/K1rAQu/CyPort-Android">CyPort-Android</a>.
 </p>
 
 ---
+
+## What it is
+
+OdinPunk runs the macOS build of Cyberpunk 2077 on the Odin 3 with no Windows emulation and no streaming. The game's
+Metal graphics are translated to Vulkan on the device. This fork reworks that translation layer for the Adreno 830:
+shader rewrites, less synchronization overhead and steady frame pacing with frame generation. In game the GPU runs at
+100% load with no overheating and no clock throttling.
+
+## Numbers (AYN Odin 3)
+
+| Scene | FPS |
+|---|---|
+| Driving through the city | 35–37 average, 30–32 in the heaviest spots |
+| Same, with Lossless Scaling frame generation x2 | around 60 |
+| Heavy scenes before this fork's optimizations | 18 |
+
+Settings: Medium preset, High textures, 16x anisotropic filtering, High global illumination range, Low level of
+detail, FSR 3 Auto (1280×720 output). Not low settings: on a 6-inch screen it looks great.
+
+## What you need
+
+- **Turnip "peanuts" r37** GPU driver, chosen in the launcher. The stock Adreno driver does not work.
+- **Your own Cyberpunk 2077 for macOS** (Steam or GOG), copied to `/sdcard/cyport-android/game`.
+- For frame generation, **your own `Lossless.dll`** from Lossless Scaling (Steam).
+
+On first launch on a Snapdragon 8 Elite the Odin 3 optimizations switch on by themselves (marker files in
+`/sdcard/cyport-android/`; delete `cyport_release_defaults_v1` to write them again).
+
+**Download:** [Releases](../../releases)
+
+---
+
+The rest of this file is the upstream CyPort-Android README.
+
 
 CyPort-Android is a small, purpose-built runtime. It loads the game's own ARM64 Mach-O binary and runs it directly
 on the phone's CPU. It provides only what that one binary needs: the Darwin system interface, the Objective-C
