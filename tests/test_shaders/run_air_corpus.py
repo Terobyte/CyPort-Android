@@ -26,6 +26,10 @@ TRANSLATOR = [METAL / f"{n}.cpp" for n in (
     "air_lower_memory", "air_lower_cfg", "air_lower_ops", "air_lower_textures", "air_lower_builtins",
     "air_cfg_struct")]
 HEADERS = [METAL / n for n in ("air_module.hpp", "air_lower.hpp", "air_cfg_struct.hpp", "metal_shaders.hpp")]
+# Private fragments included once by the .cpps above: the rebuild check must notice them too.
+FRAGMENTS = [METAL / f"{n}.inl" for n in (
+    "metal_shaders_bitcode", "metal_shaders_cache", "metal_shaders_spirv_builder",
+    "air_lower_builtins_math", "air_lower_memory_ops", "air_lower_textures_sample")]
 SOURCES = [ROOT / "tests" / "test_shaders" / "air_corpus_main.cpp"] + TRANSLATOR + [
     METAL / "metal_shaders.cpp",
     METAL / "spirv_relaxed.cpp",  # metal_shaders.cpp calls it (P3 experiment)
@@ -47,7 +51,7 @@ def find_spirv_val():
 def build():
     WORK.mkdir(parents=True, exist_ok=True)
     exe = WORK / "air_corpus.exe"
-    newest = max(p.stat().st_mtime for p in SOURCES + HEADERS)
+    newest = max(p.stat().st_mtime for p in SOURCES + HEADERS + FRAGMENTS)
     if exe.exists() and exe.stat().st_mtime >= newest:
         return exe
     cmd = ["zig", "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-g0",

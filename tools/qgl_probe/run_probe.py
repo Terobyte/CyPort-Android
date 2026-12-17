@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import toolchain  # noqa: E402
 
 SRC = Path(__file__).with_name("qgl_probe.cpp")
+FRAGMENTS = sorted(Path(__file__).parent.glob("probe_*.inl"))
 OUT = ROOT / "work" / "qgl_probe" / "qgl_probe"
 TC = toolchain.find()  # the Android SDK / NDK the APK build uses
 ADB = TC.adb
@@ -41,7 +42,8 @@ def adb(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 
 
 def build() -> None:
-    fresh = OUT.exists() and OUT.stat().st_mtime >= SRC.stat().st_mtime
+    frag_mtime = max([ SRC.stat().st_mtime ] + [ f.stat().st_mtime for f in FRAGMENTS ]) if FRAGMENTS else SRC.stat().st_mtime
+    fresh = OUT.exists() and OUT.stat().st_mtime >= frag_mtime
     if not fresh:
         OUT.parent.mkdir(parents=True, exist_ok=True)
         # Not linked against libvulkan: the probe opens libvulkan.so or a driver file itself (driver=).
