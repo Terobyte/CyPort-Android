@@ -17,6 +17,9 @@ from run_air_corpus import FRAGMENTS, HEADERS, METAL, ROOT, TRANSLATOR, WORK  # 
 SOURCES = [ROOT / "tests" / "test_shaders" / "gep_layout_diff.cpp"] + TRANSLATOR + [
     METAL / "metal_shaders.cpp",
     METAL / "spirv_relaxed.cpp",
+    METAL / "spirv_loop_unroll.cpp",
+    METAL / "spirv_bw_passes.cpp",
+    METAL / "spirv_skin_reuse.cpp",
 ]
 
 

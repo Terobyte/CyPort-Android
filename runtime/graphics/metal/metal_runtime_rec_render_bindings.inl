@@ -26,10 +26,17 @@ void enc_bind_pso_pipeline(CypMTLRenderCommandEncoder* enc, CypMTLRenderPipeline
 void enc_set_pso(CypMTLRenderCommandEncoder* enc, objc::SEL, CypMTLRenderPipelineState* pso) {
     if (!enc || !enc->cmd_buf || !pso) return;
     enc->active_pso = pso;
+    if (g_rp_narrow && (!pso->vertex_fn || !pso->vertex_fn->spv_no_mem_writes ||
+                        (pso->fragment_fn && !pso->fragment_fn->spv_no_mem_writes))) {
+        // cyport_rp_narrow_deps: the next game render pass of this command buffer keeps its full dependency.
+        enc->cmd_buf->rpn_pass_writes.store(true, std::memory_order_relaxed);
+    }
     // The pass description (PSO list) is only read for GPU-profiled command buffers and frame-probe passes.
     const bool want_pass_desc = enc->probe_pass || bc_wanted(enc->cmd_buf);
-    // Read first (no write while unchanged): parallel sub-encoders of one command buffer share this line.
-    const bool new_trace = enc->cmd_buf->last_traced_pso.load(std::memory_order_relaxed) != pso &&
+    // Read first (no write while unchanged): parallel sub-encoders of one command buffer share this line. Nothing at
+    // all once the trace is at its cap (trace_cb_full): no tag string, no write to the shared line.
+    const bool new_trace = !trace_cb_full(enc->cmd_buf) &&
+                           enc->cmd_buf->last_traced_pso.load(std::memory_order_relaxed) != pso &&
                            enc->cmd_buf->last_traced_pso.exchange(pso, std::memory_order_relaxed) != pso;
     if (new_trace || want_pass_desc) {
         const std::string tag = trace_fn_tag(pso->vertex_fn) + "+" + trace_fn_tag(pso->fragment_fn);
@@ -106,6 +113,7 @@ void enc_set_vertex_buffer(CypMTLRenderCommandEncoder* enc, CypMTLBuffer* buf, u
     ubo_slot_set_buffer(enc->vs_ubo, idx, buf);
     enc->vb_buf[idx] = buf ? buf->vk_buf.buffer : VK_NULL_HANDLE;
     enc->vb_base_off[idx] = 0;
+    enc->vb_end[idx] = buf ? buf->vk_buf.size : 0;
     enc->vb_off[idx] = off;
     enc->vb_stride[idx] = 0;
 }
@@ -237,19 +245,30 @@ void apply_raster_state_locked(CypMTLRenderCommandEncoder* enc) CYP_REQUIRES_SHA
                                 static_cast<VkStencilOp>(v.st_op[f][2]), static_cast<VkCompareOp>(v.st_op[f][3]));
             ++calls;
         }
-        if (all || v.st_cmp_mask[f] != o.st_cmp_mask[f]) {
-            vkCmdSetStencilCompareMask(cmd, ff, v.st_cmp_mask[f]);
-            ++calls;
-        }
-        if (all || v.st_write_mask[f] != o.st_write_mask[f]) {
-            vkCmdSetStencilWriteMask(cmd, ff, v.st_write_mask[f]);
-            ++calls;
-        }
-        if (all || v.st_ref[f] != o.st_ref[f]) {
-            vkCmdSetStencilReference(cmd, ff, v.st_ref[f]);
-            ++calls;
-        }
     }
+    // Compare mask, write mask and reference: a value that has to go out for both faces and is the same on both is
+    // one call for VK_STENCIL_FACE_FRONT_AND_BACK. The legacy paths keep one call per face.
+    const bool both_faces = !legacy_record_paths();
+    auto send_faces = [&](void (VKAPI_PTR* set)(VkCommandBuffer, VkStencilFaceFlags, uint32_t), const uint32_t* nv,
+                          const uint32_t* ov) {
+        const bool front = all || nv[0] != ov[0], back = all || nv[1] != ov[1];
+        if (front && back && nv[0] == nv[1] && both_faces) {
+            set(cmd, VK_STENCIL_FACE_FRONT_AND_BACK, nv[0]);
+            ++calls;
+            return;
+        }
+        if (front) {
+            set(cmd, VK_STENCIL_FACE_FRONT_BIT, nv[0]);
+            ++calls;
+        }
+        if (back) {
+            set(cmd, VK_STENCIL_FACE_BACK_BIT, nv[1]);
+            ++calls;
+        }
+    };
+    send_faces(vkCmdSetStencilCompareMask, v.st_cmp_mask, o.st_cmp_mask);
+    send_faces(vkCmdSetStencilWriteMask, v.st_write_mask, o.st_write_mask);
+    send_faces(vkCmdSetStencilReference, v.st_ref, o.st_ref);
     if (all || v.cull != o.cull) {
         g_dyn_ds.cull(cmd, static_cast<VkCullModeFlags>(v.cull));
         ++calls;
@@ -306,6 +325,12 @@ void bind_vertex_buffers_locked(CypMTLRenderCommandEncoder* enc) CYP_REQUIRES_SH
         if (b.binding < 32 && b.binding != kZeroVertexBinding) {
             vb = enc->vb_buf[b.binding];
             vo = enc->vb_off[b.binding];
+            // Turnip computes the fetch size as buffer size - offset: an offset past the end wraps it to ~2^64 and
+            // the vertex fetch walks off into unmapped memory (GPU page fault -> DEVICE_LOST). Bind zeros instead.
+            if (vb != VK_NULL_HANDLE && enc->vb_end[b.binding] != 0 && vo >= enc->vb_end[b.binding]) {
+                g_oob_vb.fetch_add(1, std::memory_order_relaxed);
+                vb = VK_NULL_HANDLE;
+            }
         }
         if (vb == VK_NULL_HANDLE) {
             if (b.binding != kZeroVertexBinding) {
@@ -392,6 +417,53 @@ void bind_index_buffer_locked(CypMTLRenderCommandEncoder* enc, VkBuffer buf, VkD
     enc->ib_last_type = type;
 }
 
+// CYP_RESOLVE_PTRS: the pointers fn's preamble would chase from its [[buffer(n)]] roots, read through the host
+// mappings now (the argument buffers are written before the draw is encoded). A hop the guard would send to the null
+// buffer gives 0, as on the GPU; a hop the CPU cannot read (no mapping) also gives 0 and is counted as a miss.
+std::atomic<uint64_t> g_resolve_draws{0}, g_resolve_ptrs{0}, g_resolve_misses{0};
+void resolve_stage_pointers(CypMTLRenderCommandEncoder* enc, const CypMTLFunction* f, const uint64_t* roots,
+                            uint64_t* inline_out, uint32_t n_inline, uint64_t& table_bda) {
+    if (f == nullptr || f->resolve.empty()) return;
+    const uint64_t hi_limit = wild_addr_limit_hi();
+    auto guard_ok = [&](uint64_t p) {
+        const uint64_t hi = p >> 32;
+        return hi < hi_limit && (hi != 0 || (p & 0xFFFFFFFFu) >= 524288u);
+    };
+    uint64_t vals[kResolvedMax];
+    const size_t n = std::min<size_t>(f->resolve.size(), kResolvedMax);
+    uint32_t misses = 0;
+    for (size_t k = 0; k < n; ++k) {
+        const ResolveChain& c = f->resolve[k];
+        uint64_t p = roots[c.slot];
+        for (uint32_t d = 0; d < c.depth; ++d) {
+            if (!guard_ok(p)) {
+                p = 0;
+                break;
+            }
+            if (!read_gpu_qword_fast(p + c.off[d], p)) {
+                p = 0;
+                ++misses;
+                break;
+            }
+        }
+        vals[k] = p;
+    }
+    std::memcpy(inline_out, vals, std::min<size_t>(n, n_inline) * 8);
+    if (n > n_inline) {
+        const uint64_t bda = alloc_args_ring(enc->rec, enc->cmd_buf, vals + n_inline, (n - n_inline) * 8);
+        if (bda) table_bda = bda;
+    }
+    const uint64_t draws = g_resolve_draws.fetch_add(1, std::memory_order_relaxed);
+    g_resolve_ptrs.fetch_add(n, std::memory_order_relaxed);
+    if (misses) g_resolve_misses.fetch_add(misses, std::memory_order_relaxed);
+    if ((draws & 0x3FFFFu) == 0) {
+        CYP_LOGI("CYP_MTL", "resolve_ptrs: %llu stage draws, %llu pointers, %llu unreadable hops",
+                 static_cast<unsigned long long>(draws + 1),
+                 static_cast<unsigned long long>(g_resolve_ptrs.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_resolve_misses.load(std::memory_order_relaxed)));
+    }
+}
+
 void resolve_draw_push_constants(CypMTLRenderCommandEncoder* enc, PushConstantsData& pc) {
     if (enc->vs_args_dirty || enc->vs_args_bda == 0) {
         enc->vs_args_bda = alloc_stage_args(enc->rec, enc->cmd_buf, &enc->vs_args);
@@ -405,6 +477,88 @@ void resolve_draw_push_constants(CypMTLRenderCommandEncoder* enc, PushConstantsD
     pc.fs_args_bda = enc->fs_args_bda;
     std::memcpy(pc.bufs_a, enc->vs_args.buffers, sizeof(pc.bufs_a));
     std::memcpy(pc.bufs_b, enc->fs_args.buffers, sizeof(pc.bufs_b));
+    if (enc->active_pso) {
+        resolve_stage_pointers(enc, enc->active_pso->vertex_fn, pc.bufs_a, pc.resolved_a, kPcResolvedInlineA,
+                               pc.resolved_bda_a);
+        resolve_stage_pointers(enc, enc->active_pso->fragment_fn, pc.bufs_b, pc.resolved_b, kPcResolvedInlineB,
+                               pc.resolved_bda_b);
+    }
+}
+
+// CYP_BD_PRED (experiment P13): vs:d8628bfe459d (braindance particles, ~4.7M vertices / 3.2 ms on AS-12) sends every
+// vertex to NaN unless float@(*(*(buffer(2)+24)+0)+20) > 0. That chain is read here through the host mappings
+// (CPU-written argument data, as CYP_RESOLVE_PTRS assumes). count: tally how many draws are dead; on: also skip them.
+// A chain the CPU cannot read never skips.
+std::atomic<uint64_t> g_bdp_draws{0}, g_bdp_dead{0}, g_bdp_miss{0}, g_bdp_verts{0}, g_bdp_dead_verts{0};
+int bd_pred_mode() {
+    static const int m = [] {
+        const char* e = ::getenv("CYP_BD_PRED");
+        if (!e || !*e) return 0;
+        return std::strcmp(e, "on") == 0 ? 2 : 1;
+    }();
+    return m;
+}
+bool bd_pred_skip(CypMTLRenderCommandEncoder* enc, const PushConstantsData& pc, uint64_t verts) {
+    const int mode = bd_pred_mode();
+    if (mode == 0) return false;
+    const CypMTLFunction* vf = enc->active_pso ? enc->active_pso->vertex_fn : nullptr;
+    if (!vf || std::strncmp(vf->trace_tag, "vs:d8628bfe459d", 15) != 0) return false;
+    uint64_t p = pc.bufs_a[2], q = 0;
+    bool ok = p != 0 && read_gpu_qword_fast(p + 24, p) && p != 0 && read_gpu_qword_fast(p, p) && p != 0 &&
+              read_gpu_qword_fast(p + 16, q);
+    float v = 0.0f;
+    if (ok) {
+        const uint32_t hi = static_cast<uint32_t>(q >> 32);
+        std::memcpy(&v, &hi, 4);
+    }
+    const bool dead = ok && !(v > 0.0f);  // NaN too: `> 0` is false on the GPU as well
+    const uint64_t n = g_bdp_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+    g_bdp_verts.fetch_add(verts, std::memory_order_relaxed);
+    if (!ok) g_bdp_miss.fetch_add(1, std::memory_order_relaxed);
+    if (dead) {
+        g_bdp_dead.fetch_add(1, std::memory_order_relaxed);
+        g_bdp_dead_verts.fetch_add(verts, std::memory_order_relaxed);
+    }
+    if (n <= 8 || (n & 0x3FFu) == 0) {
+        CYP_LOGI("CYP_MTL", "bd_pred(%s): %llu draws (%llu verts), dead %llu (%llu verts), unreadable %llu; last v=%g ok=%d",
+                 mode == 2 ? "on" : "count", static_cast<unsigned long long>(n),
+                 static_cast<unsigned long long>(g_bdp_verts.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_bdp_dead.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_bdp_dead_verts.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_bdp_miss.load(std::memory_order_relaxed)), v, ok ? 1 : 0);
+    }
+    return mode == 2 && dead;
+}
+
+// CYP_DEAD_WORK (marker cyport_dead_work): draws that cannot produce a fragment on Metal. A zero vertex / index /
+// instance count draws nothing there, but the instanced paths draw max(1, instances); a zero-area scissor clips
+// everything. count: tally them (per kind); on: skip them before any state is recorded.
+std::atomic<uint64_t> g_dw_draws{0}, g_dw_zero{0}, g_dw_inst0{0}, g_dw_scissor{0};
+int dead_work_mode() {
+    static const int m = [] {
+        const char* e = ::getenv("CYP_DEAD_WORK");
+        if (!e || !*e) return 0;
+        return std::strcmp(e, "on") == 0 ? 2 : 1;
+    }();
+    return m;
+}
+bool dead_work_skip(CypMTLRenderCommandEncoder* enc, uint64_t count, uint64_t inst_count) {
+    const int mode = dead_work_mode();
+    if (mode == 0) return false;
+    const bool zero = count == 0, inst0 = inst_count == 0;
+    const bool sc = enc->cur_sc.extent.width == 0 || enc->cur_sc.extent.height == 0;
+    const uint64_t n = g_dw_draws.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (zero) g_dw_zero.fetch_add(1, std::memory_order_relaxed);
+    else if (inst0) g_dw_inst0.fetch_add(1, std::memory_order_relaxed);
+    else if (sc) g_dw_scissor.fetch_add(1, std::memory_order_relaxed);
+    if ((n & 0xFFFFu) == 0) {
+        CYP_LOGI("CYP_MTL", "dead_work(%s): %llu draws, zero count %llu, zero instances %llu, empty scissor %llu",
+                 mode == 2 ? "on" : "count", static_cast<unsigned long long>(n),
+                 static_cast<unsigned long long>(g_dw_zero.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_dw_inst0.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_dw_scissor.load(std::memory_order_relaxed)));
+    }
+    return mode == 2 && (zero || inst0 || sc);
 }
 
 // EXP kExpQcomUboCbuffers (metal_shaders.hpp kUboSet): pushes the uniform buffers a pipeline's shaders read. `mask`

@@ -331,7 +331,15 @@
                     root->skin_verts += sub->skin_verts;
                     root->static_verts += sub->static_verts;
                     root->skin_draws += sub->skin_draws;
+                    root->vsrc_draws_vin += sub->vsrc_draws_vin;
+                    root->vsrc_draws_pulled += sub->vsrc_draws_pulled;
+                    root->vsrc_verts_vin += sub->vsrc_verts_vin;
+                    root->vsrc_verts_pulled += sub->vsrc_verts_pulled;
+                    sub->vsrc_draws_vin = sub->vsrc_draws_pulled = 0;
+                    sub->vsrc_verts_vin = sub->vsrc_verts_pulled = 0;
                     lrz_stats::merge(root, sub);
+                } else {
+                    add_vertex_source_pass(sub);  // no root to carry them: straight to the run-wide counters
                 }
                 if (sub->bc_draws) {  // per-draw breadcrumbs, in the order vkCmdExecuteCommands runs the sub-encoders
                     if (root) {

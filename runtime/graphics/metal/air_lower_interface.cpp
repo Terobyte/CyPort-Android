@@ -887,6 +887,16 @@ void AirLowering::bind_parameters() {
                             {spv.type_pointer(kSpvStoragePushConstant, t_u64), bp, var_pc, spv.const_u32(member)});
                 v.spv_id = spv.alloc_id();
                 spv.emit_op(61 /* OpLoad */, {t_u64, v.spv_id, bp});
+                if (translator_env_switches() & 2u) {
+                    // CYP_EXTRA_PREAMBLE_ROUND (perf test, 12-15): the root also waits for a load of the null buffer's
+                    // first word (always 0), one more memory round in every preamble that chases this buffer.
+                    const uint32_t z32 = emit_stage_args_load(t_u32, 4, null_bda);
+                    const uint32_t z64 = spv.alloc_id();
+                    spv.emit_op(113 /* OpUConvert */, {t_u64, z64, z32});
+                    const uint32_t sum = spv.alloc_id();
+                    spv.emit_op(128 /* OpIAdd */, {t_u64, sum, v.spv_id, z64});
+                    v.spv_id = sum;
+                }
             } else {
                 uint32_t off_id = spv.const_u64(static_cast<uint64_t>(pm.location_idx) * 8ULL);
                 uint32_t slot_addr = spv.alloc_id();

@@ -12,6 +12,7 @@
 #include <android/log.h>
 #include <atomic>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <memory>
@@ -66,7 +67,7 @@ void set_reason(const char *fmt, const char *a = "", const char *b = "") {
 
 bool file_exists(const std::string &p) { struct stat st; return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode); }
 
-void build_cache(std::string dll, std::string cache) {
+void build_cache(std::string dll, std::string cache, bool fp16) {
     bool matches = false;
     if (file_exists(cache) && lsfg::cacheMatchesSource(cache, dll, matches) == lsfg::DllStatus::Ok && matches) {
         LB_LOGI("shader cache %s is current", cache.c_str());
@@ -77,7 +78,7 @@ void build_cache(std::string dll, std::string cache) {
     LB_LOGI("translating the LSFG shaders of %s into %s", dll.c_str(), cache.c_str());
     lsfg::DllStatus st = lsfg::DllStatus::Ok;
     try {
-        st = lsfg::buildCache(dll, cache, /*preferFp16=*/false);
+        st = lsfg::buildCache(dll, cache, fp16);
     } catch (const std::exception &e) {
         // DXVK's translator throws on DXBC it cannot parse (a file that is not Lossless.dll, an unknown version).
         set_reason("Lossless.dll: shader translation threw (%s)", e.what());
@@ -116,14 +117,18 @@ void lsfgb_start(const char *dll_path, const char *cache_path) {
         return;
     }
     if (!g_status.compare_exchange_strong(expected, LSFGB_BUILDING)) return;
-    const std::string dll(dll_path), cache(cache_path);
+    // P39 (cyport_lsfg_fp16): prefer the DLL's native fp16 SPIR-V (Adreno runs fp16 ALU at twice the fp32 rate);
+    // its own cache file, so switching the marker never reuses the other variant's modules.
+    const char* fp16_env = std::getenv("CYP_LSFG_FP16");
+    const bool fp16 = fp16_env && fp16_env[0] == '1';
+    const std::string dll(dll_path), cache(fp16 ? std::string(cache_path) + ".fp16" : std::string(cache_path));
     if (!file_exists(dll)) {
         set_reason("Lossless.dll not found: %s", dll_path);
         g_status.store(LSFGB_NO_DLL);
         return;
     }
     { std::lock_guard<std::mutex> lk(g_mu); g_dll = dll; g_cache = cache; snprintf(g_reason, sizeof g_reason, "translating the shaders of %s", dll.c_str()); }
-    std::thread(build_cache, dll, cache).detach();   // DXVK's translator over 25 shaders: seconds on a phone, never on the present thread
+    std::thread(build_cache, dll, cache, fp16).detach();   // DXVK's translator over 25 shaders: seconds on a phone, never on the present thread
 }
 
 int lsfgb_status(void) { return g_status.load(); }

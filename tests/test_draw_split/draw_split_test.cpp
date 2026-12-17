@@ -131,7 +131,8 @@ TEST(DrawSplit, SamePrimitivesAsWholeDraw) {
 
 TEST(DrawSplit, LargeCounts) {
     for (ds::Topology t : kSplittable) {
-        for (uint32_t count : {6145u, 12288u, 12289u, 1000000u, 3000003u}) {
+        constexpr uint32_t th = ds::kDefaultThreshold;  // counts just above one and two chunks, then huge ones
+        for (uint32_t count : {th + 1, 2 * th, 2 * th + 1, 1000000u, 3000003u}) {
             uint32_t chunks = 0, max_chunk = 0;
             const auto split = assemble_split(t, count, ds::kDefaultThreshold, &chunks, &max_chunk);
             ASSERT_EQ(split, assemble(t, 0, count)) << static_cast<int>(t) << " " << count;

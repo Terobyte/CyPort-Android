@@ -270,6 +270,7 @@ void unregister_buffer_range(uint64_t base, uint64_t released_frame) {
     FreedRange f{base, it->second.size, std::move(it->second.label), released_frame,
                  g_present_count.load(std::memory_order_relaxed)};
     g_buf_ranges.erase(it);
+    g_buf_ranges_gen.fetch_add(1, std::memory_order_release);
     if (g_freed_ranges.size() < kFreedRangeHistory) {
         g_freed_ranges.push_back(std::move(f));
     } else {

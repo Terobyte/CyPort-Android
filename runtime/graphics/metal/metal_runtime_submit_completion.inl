@@ -269,6 +269,18 @@ std::atomic<bool> g_split_heavy_compute{false};
 // Completion thread only. `ran_ns`: from the command buffer's last vkQueueSubmit (or the previous completion) to its
 // fence; `done_ns`: when the fence signalled.
 void split_heavy_compute_update(const CypMTLCommandBuffer* cb, int64_t ran_ns, int64_t done_ns) {
+    // CYP_FORCE_SPLIT (marker cyport_force_split): measurement only. Splitting stays on for the whole run, so the
+    // frame pays one extra vkQueueSubmit (+ its barrier) per heavy dispatch: the cost of a submission boundary.
+    static const bool s_force = [] {
+        const char* e = ::getenv("CYP_FORCE_SPLIT");
+        return e && *e && *e != '0';
+    }();
+    if (s_force) {
+        if (!g_split_heavy_compute.exchange(true, std::memory_order_relaxed)) {
+            CYP_LOGW(kTag, "CYP_FORCE_SPLIT: heavy compute dispatches end their VkCommandBuffer for the whole run");
+        }
+        return;
+    }
     static int64_t s_last_long_ns = 0;
     static uint32_t s_armings = 0, s_other_logs = 0;
     const bool heavy = cb->heavy_dispatches != 0;
@@ -523,6 +535,7 @@ void completion_thread_main() {
         }
         const int64_t done_ns = mono_now_ns();
         if (status == 4 && pc.fence != VK_NULL_HANDLE) gpu_timing_collect(pc.seq);
+        if (status == 4 && pc.cb) frame_ts::collect(pc.cb);
         if (pc.cb) {
             // GPU busy time: from max(submit, previous completion) to this completion.
             static int64_t s_prev_done = 0;

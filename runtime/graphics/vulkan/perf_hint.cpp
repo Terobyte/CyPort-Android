@@ -49,6 +49,49 @@ constexpr int64_t kMinActualNs = 100'000;
 constexpr const char* kMeasureText = "busiest hinted thread's CPU time per frame vs the pacing period (V2)";
 constexpr const char* kLegacyMeasureText = "LEGACY frame period minus pacing waits vs 0.9 x GPU time per frame";
 std::atomic<bool> g_legacy_measure{false};
+
+// Thermal-aware efficiency on top of the V2 measure (P41, marker cyport_adpf_mode -> CYP_ADPF_MODE). The log of 12-16:
+// heavy scenes are GPU-bound (29 ms of a 35 ms frame, the same with thermal status none and severe), "severe" comes a
+// minute in with the GPU clock untouched, and three minutes of it ended in a stall. Raising the CPU clocks would only
+// bring that closer, so the policy goes the other way: ask the system for efficient cores / clocks once it gets warm.
+//   auto - setPreferPowerEfficiency from kWarmHeadroom, back below kWarmExitHeadroom (default, no marker)
+//   eco  - always
+//   off  - never (only the launcher's own setting)
+enum class Mode { Auto, Eco, Off };
+constexpr float kWarmHeadroom = 0.85f, kWarmExitHeadroom = 0.75f;
+constexpr int64_t kDwellNs = 5'000'000'000;  // leaving eco waits this long; entering is immediate
+
+Mode adpf_mode() {
+    static const Mode s_mode = [] {
+        const char* e = std::getenv("CYP_ADPF_MODE");
+        const std::string v = e ? e : "";
+        const Mode m = v == "eco" ? Mode::Eco : v == "off" ? Mode::Off : Mode::Auto;
+        CYP_LOGI(kTag, "ADPF thermal policy (P41): %s",
+                 m == Mode::Eco ? "eco: prefer power efficiency always"
+                 : m == Mode::Off ? "off"
+                                  : "auto: prefer power efficiency from thermal headroom 0.85, back below 0.75");
+        return m;
+    }();
+    return s_mode;
+}
+
+// on_present only: true = ask for power efficiency now.
+bool policy_eco(int64_t now_ns) {
+    static bool s_eco = false;
+    static int64_t s_since_ns = 0;
+    const Mode mode = adpf_mode();
+    if (mode != Mode::Auto) return mode == Mode::Eco;
+    const float hr = thermal_headroom();
+    if (std::isnan(hr)) return s_eco;
+    const bool want = s_eco ? hr >= kWarmExitHeadroom : hr >= kWarmHeadroom;
+    if (want != s_eco && (want || now_ns - s_since_ns >= kDwellNs)) {
+        CYP_LOGI(kTag, "ADPF thermal policy: efficiency %s (thermal headroom %.2f)", want ? "on" : "off",
+                 static_cast<double>(hr));
+        s_eco = want;
+        s_since_ns = now_ns;
+    }
+    return s_eco;
+}
 // A failed createSession is tried again (0.1.224): in 0.1.223 the first try came during start-up, when the game starts
 // and ends threads all the time, failed once and switched ADPF off for the whole run, although the same device had
 // given a session in 0.1.222. Attempt n waits n x kRetryNs after the one before.
@@ -230,6 +273,10 @@ CpuSample sample_probes() {
     }
     return s;
 }
+
+std::atomic<int64_t> g_last_cpu_max_ns{0};
+std::atomic<int32_t> g_last_cpu_tid{0};
+std::atomic<uint64_t> g_last_cpu_gen{0};
 
 void request_scan() {
     {
@@ -491,6 +538,13 @@ void set_legacy_measure(bool legacy) {
     CYP_LOGI(kTag, "ADPF: measure %s", legacy ? kLegacyMeasureText : kMeasureText);
 }
 
+bool last_cpu_sample(int64_t* max_ns, int32_t* tid, uint64_t* gen) {
+    *gen = g_last_cpu_gen.load(std::memory_order_acquire);
+    *max_ns = g_last_cpu_max_ns.load(std::memory_order_relaxed);
+    *tid = g_last_cpu_tid.load(std::memory_order_relaxed);
+    return *gen != 0;
+}
+
 void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns) {
     // The setting changes while the game runs (configure from the UI thread); the session is only touched here.
     static bool s_applied_efficient = false;
@@ -522,7 +576,7 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
         return;
     }
     if (g_failed) return;
-    const bool efficient = g_efficient.load(std::memory_order_relaxed);
+    const bool efficient = g_efficient.load(std::memory_order_relaxed) || policy_eco(now_ns);
     if (g_session && efficient != s_applied_efficient) {
         const int eff = g_api.prefer_efficiency ? g_api.prefer_efficiency(g_session, efficient) : -1;
         CYP_LOGI(kTag, "ADPF (P1): prefer power efficiency %s (%s)", efficient ? "on" : "off",
@@ -548,6 +602,11 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
     // Since the previous present, per hinted thread (both measures sample it; only the new one reports it).
     const CpuSample cpu = sample_probes();
     if (cpu.lost) request_scan();
+    if (cpu.valid) {
+        g_last_cpu_max_ns.store(cpu.max_ns, std::memory_order_relaxed);
+        g_last_cpu_tid.store(cpu.max_tid, std::memory_order_relaxed);
+        g_last_cpu_gen.fetch_add(1, std::memory_order_release);
+    }
     int64_t actual = 0, target = 0;
     if (legacy) {
         actual = std::max<int64_t>(period - wait, kMinActualNs);
@@ -564,6 +623,7 @@ void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period
     if (!g_session) {
         if (now_ns < g_retry_ns) return;
         if (!create_session(now_ns, target)) return;  // g_failed once there is no point in trying again
+        s_applied_efficient = g_efficient.load(std::memory_order_relaxed);  // what create_session applied
         rebuild_probes();
         g_scan_live.store(true, std::memory_order_relaxed);
         start_scanner();

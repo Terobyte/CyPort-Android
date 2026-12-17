@@ -45,7 +45,7 @@ uint32_t AirLowering::guard_addr(uint32_t addr_u64, uint32_t* mask_out) {
     uint32_t lo = 0, hi = 0;
     split_u64(addr_u64, lo, hi);
     const uint32_t below_limit = op(176 /* OpULessThan */, t_bool,
-                                    {hi, spv.const_u32(static_cast<uint32_t>(kWildAddrLimit >> 32))});
+                                    {hi, spv.const_u32(wild_addr_limit_hi())});
     const uint32_t hi_nz = op(171 /* OpINotEqual */, t_bool, {hi, spv.const_u32(0)});
     const uint32_t lo_ok = op(174 /* OpUGreaterThanEqual */, t_bool,
                               {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit))});
@@ -78,7 +78,7 @@ uint32_t AirLowering::store_addr(uint32_t addr_u64) {
     uint32_t lo = 0, hi = 0;
     split_u64(addr_u64, lo, hi);
     const uint32_t below_limit = op(176 /* OpULessThan */, t_bool,
-                                    {hi, spv.const_u32(static_cast<uint32_t>(kWildAddrLimit >> 32))});
+                                    {hi, spv.const_u32(wild_addr_limit_hi())});
     const uint32_t hi_nz = op(171 /* OpINotEqual */, t_bool, {hi, spv.const_u32(0)});
     const uint32_t lo_ok = op(174 /* OpUGreaterThanEqual */, t_bool,
                               {lo, spv.const_u32(static_cast<uint32_t>(kNullGuardLimit))});
@@ -751,6 +751,15 @@ uint32_t AirLowering::ensure_u64(uint32_t spv_id, uint32_t air_tid) {
     return spv_id;
 }
 
+uint32_t AirLowering::ensure_s64(uint32_t spv_id, uint32_t air_tid) {
+    if (air_tid < mod.types.size() && mod.types[air_tid].kind == AirType::Int && mod.types[air_tid].bits == 32) {
+        uint32_t r = spv.alloc_id();
+        spv.emit_op(114 /* OpSConvert */, {t_u64, r, spv_id});
+        return r;
+    }
+    return ensure_u64(spv_id, air_tid);
+}
+
 void AirLowering::resolve_ce(uint32_t vid) {
     if (vid >= mod.values.size() || ce_state[vid] != 0) return;
     AirValue& v = mod.values[vid];
@@ -913,6 +922,8 @@ void AirLowering::setup_memory_guard() {
     // The runtime aligns null_bda to 1 MiB (metal_runtime kNullBufAlign), so the low-word add never carries and
     // the redirected address equals null_bda + (addr & (kNullGuardLimit - 1)) exactly.
     static_assert(kWildAddrLimit == (1ULL << 40) && kNullGuardLimit <= (1u << 20), "32-bit guard form assumptions");
+    // The upper bound is a whole number of 4 GiB (hi < wild_addr_limit_hi()): kWildAddrLimit by default, lower on
+    // Adreno (set_wild_addr_limit_hi).
     t_v2u32 = spv.type_vector(t_u32, 2);
     // The two 32-bit words of a u64. One OpBitcast to uvec2 where the driver gets that right; Qualcomm's compiler
     // returns only 16 bits of the low word for a value loaded from a push constant or from memory (metal_runtime's

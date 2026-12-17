@@ -20,6 +20,19 @@
                              nullptr);
         count_barrier(kBarComputeFinish);
     };
+    // cyport_bufcopy_batch: records the pending regions. Caller holds the recording lock of be->cmd_buf.
+    static auto bufcopy_flush_locked = +[](ExtraMetalTypes::BlitEncoder* be) {
+        if (!be->pend_n) return;
+        vkCmdCopyBuffer(be->cmd_buf->cmd, be->last_src, be->last_dst, be->pend_n, be->pend);
+        bufcopy_stats::g_calls.fetch_add(1, std::memory_order_relaxed);
+        be->pend_n = 0;
+    };
+    // Every other blit command starts with this: the pending copies keep their place in the command order.
+    static auto bufcopy_flush = +[](ExtraMetalTypes::BlitEncoder* be) {
+        if (!be || !be->pend_n || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE) return;
+        RecGuard rg(be->cmd_buf);
+        bufcopy_flush_locked(be);
+    };
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLBuffer* src, uint64_t soff, CypMTLBuffer* dst, uint64_t doff, uint64_t sz) {
             if (!src || !dst || sz == 0 || soff + sz > src->vk_buf.size || doff + sz > dst->vk_buf.size) {
@@ -45,12 +58,42 @@
             // Recording mode: xfer_begin_locked and the copy only touch this command buffer (130-150 buffer copies
             // per frame took the lock exclusively until 0.1.95, each one stopping all recording threads).
             RecGuard rg(be->cmd_buf);
-            xfer_begin_locked(be->cmd_buf, rb, re, wb, we);
+            CypMTLCommandBuffer* cb = be->cmd_buf;
+            const bool same_pair = be->last_src == src->vk_buf.buffer && be->last_dst == dst->vk_buf.buffer;
+            // Turnip copies in blocks of 16, 4 or 1 bytes, the smallest of a call's regions: one class per call.
+            const uint64_t al = sz | (src->vk_buf.device_address + soff) | (dst->vk_buf.device_address + doff);
+            const uint8_t cls = !(al & 15) ? 16 : !(al & 3) ? 4 : 1;
+            if (be->pend_n) {
+                // The barrier xfer_begin_locked is about to record (or a full table) must come after the pending copies.
+                constexpr uint8_t kSlots = static_cast<uint8_t>(sizeof(cb->xfer_ranges) / sizeof(cb->xfer_ranges[0]));
+                bool hazard = !cb->xfer_pending || cb->xfer_n + 2 > kSlots;
+                for (uint8_t i = 0; i < cb->xfer_n && !hazard; ++i) {
+                    const auto& r = cb->xfer_ranges[i];
+                    if (wb < we && wb < r.end && r.begin < we) hazard = true;
+                    if (r.write && rb < re && rb < r.end && r.begin < re) hazard = true;
+                }
+                if (hazard || !same_pair || cls != be->pend_cls ||
+                    be->pend_n >= sizeof(be->pend) / sizeof(be->pend[0]) || !bufcopy_stats::batch_on()) {
+                    bufcopy_flush_locked(be);
+                }
+            }
+            xfer_begin_locked(cb, rb, re, wb, we);
             VkBufferCopy bc{soff, doff, sz};
-            vkCmdCopyBuffer(be->cmd_buf->cmd, src->vk_buf.buffer, dst->vk_buf.buffer, 1, &bc);
+            bufcopy_stats::count_copy(dst->vk_buf.device_address + doff, sz, !same_pair);
+            be->last_src = src->vk_buf.buffer;
+            be->last_dst = dst->vk_buf.buffer;
+            ++be->buf_copies;
+            if (bufcopy_stats::batch_on()) {
+                be->pend[be->pend_n++] = bc;
+                be->pend_cls = cls;
+            } else {
+                vkCmdCopyBuffer(cb->cmd, src->vk_buf.buffer, dst->vk_buf.buffer, 1, &bc);
+                bufcopy_stats::g_calls.fetch_add(1, std::memory_order_relaxed);
+            }
         }));
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "fillBuffer:range:value:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLBuffer* buf, NSRange range, uint8_t val) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
             if (!buf || range.length == 0 || range.location + range.length > buf->vk_buf.size) return;
             if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || buf->vk_buf.buffer == VK_NULL_HANDLE) {
                 if (buf->vk_buf.mapped) std::memset(static_cast<uint8_t*>(buf->vk_buf.mapped) + range.location, val, range.length);
@@ -260,16 +303,21 @@
     };
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLBuffer* s, uint64_t soff, uint64_t sbpr, uint64_t sbpi, MTLSize ssz, CypMTLTexture* dst, uint64_t dsl, uint64_t dlvl, MTLOrigin dorig) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
+            if (be) liveness::on_texture_use(be->cmd_buf, dst);
             blit_buf_to_tex(be, s, soff, sbpr, sbpi, ssz, dst, dsl, dlvl, dorig);
         }));
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLBuffer* s, uint64_t soff, uint64_t sbpr, uint64_t sbpi, MTLSize ssz, CypMTLTexture* dst, uint64_t dsl, uint64_t dlvl, MTLOrigin dorig, uint64_t) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
+            if (be) liveness::on_texture_use(be->cmd_buf, dst);
             blit_buf_to_tex(be, s, soff, sbpr, sbpi, ssz, dst, dsl, dlvl, dorig);
         }));
     // Texture -> buffer readback (GPU copy in command order; the CPU reads the buffer after completion).
     static auto blit_tex_to_buf = +[](
         ExtraMetalTypes::BlitEncoder* be, CypMTLTexture* src, uint64_t sslice, uint64_t slevel, MTLOrigin sorig,
         MTLSize ssize, CypMTLBuffer* dst, uint64_t doff, uint64_t dbpr, uint64_t dbpi) {
+        if (be) liveness::on_texture_use(be->cmd_buf, src);
         if (src && src->tbuf_vk != VK_NULL_HANDLE && dst) {
             const uint64_t bpp = src->tbuf_bpp ? src->tbuf_bpp : 1;
             tbuf_copy(be, "copyFromTexBuf->Buffer", src->tbuf_vk, src->tbuf_vk_off + sorig.x * bpp,
@@ -354,10 +402,12 @@
     };
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLTexture* s, uint64_t ssl, uint64_t slvl, MTLOrigin so, MTLSize ssz, CypMTLBuffer* d, uint64_t doff, uint64_t dbpr, uint64_t dbpi) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
             blit_tex_to_buf(be, s, ssl, slvl, so, ssz, d, doff, dbpr, dbpi);
         }));
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLTexture* s, uint64_t ssl, uint64_t slvl, MTLOrigin so, MTLSize ssz, CypMTLBuffer* d, uint64_t doff, uint64_t dbpr, uint64_t dbpi, uint64_t) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
             blit_tex_to_buf(be, s, ssl, slvl, so, ssz, d, doff, dbpr, dbpi);
         }));
     // Texture -> texture copy, every Metal variant. Levels and slices are relative to each texture: a view starts at
@@ -374,6 +424,10 @@
         uint64_t slice_cnt, uint64_t level_cnt) {
         static constexpr const char* kKindName[] = {"region", "surfaces", "whole"};
         g_stat_tex_copy[kind].fetch_add(1, std::memory_order_relaxed);
+        if (be) {
+            liveness::on_texture_use(be->cmd_buf, src);
+            liveness::on_texture_use(be->cmd_buf, dst);
+        }
         if (src && dst && src->tbuf_vk != VK_NULL_HANDLE && dst->tbuf_vk != VK_NULL_HANDLE) {
             const uint64_t bpp = src->tbuf_bpp ? src->tbuf_bpp : 1;
             const uint64_t elems = ssz.width ? ssz.width : std::min(src->width, dst->width);
@@ -560,11 +614,13 @@
     };
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLTexture* src, uint64_t ssl, uint64_t slvl, MTLOrigin sorig, MTLSize ssz, CypMTLTexture* dst, uint64_t dsl, uint64_t dlvl, MTLOrigin dorig) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
             if (ssz.width == 0 || ssz.height == 0) return;  // empty region (and {0,0,0} means whole surfaces below)
             blit_tex_to_tex(be, kTcRegion, src, ssl, slvl, sorig, ssz, dst, dsl, dlvl, dorig, 1, 1);
         }));
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLTexture* src, uint64_t ssl, uint64_t slvl, CypMTLTexture* dst, uint64_t dsl, uint64_t dlvl, uint64_t scnt, uint64_t lcnt) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
             if (scnt == 0 || lcnt == 0) return;
             blit_tex_to_tex(be, kTcSurfaces, src, ssl, slvl, {0, 0, 0}, {0, 0, 0}, dst, dsl, dlvl, {0, 0, 0}, scnt, lcnt);
         }));
@@ -573,7 +629,12 @@
     // and up), then copies min(remaining levels) x min(slices). Until 0.1.184 this copied level 0 to level 0.
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "copyFromTexture:toTexture:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLTexture* src, CypMTLTexture* dst) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
             if (!src || !dst) return;
+            if (be) {
+                liveness::on_texture_use(be->cmd_buf, src);
+                liveness::on_texture_use(be->cmd_buf, dst);
+            }
             if (src->tbuf_vk != VK_NULL_HANDLE || dst->tbuf_vk != VK_NULL_HANDLE || src->vk_img.image == VK_NULL_HANDLE ||
                 dst->vk_img.image == VK_NULL_HANDLE) {
                 blit_tex_to_tex(be, kTcWhole, src, 0, 0, {0, 0, 0}, {0, 0, 0}, dst, 0, 0, {0, 0, 0}, 1, 1);
@@ -631,7 +692,9 @@
     // Mip chain by successive linear blits (each level from the previous one), like Metal's box filter.
     objc::register_method(ExtraMetalTypes::cls_blit_enc(), "generateMipmapsForTexture:",
         reinterpret_cast<objc::IMP>(+[](ExtraMetalTypes::BlitEncoder* be, objc::SEL, CypMTLTexture* t) {
+            bufcopy_flush(be);  // cyport_bufcopy_batch: pending buffer copies keep their place
             if (!be || !be->cmd_buf || be->cmd_buf->cmd == VK_NULL_HANDLE || !t || t->vk_img.image == VK_NULL_HANDLE) return;
+            liveness::on_texture_use(be->cmd_buf, t);
             const auto& img = t->vk_img;
             if (img.mip_levels <= 1) return;
             const VkFormatFeatureFlags ff = vk_format_features(img.format);
@@ -718,6 +781,14 @@
             // other encoder of the command buffer can use it. (Deferred buffer copies stay deferred, as before.)
             if (!be || !be->cmd_buf) return;
             RecGuard rg(be->cmd_buf);
+            if (be->cmd_buf->cmd != VK_NULL_HANDLE) bufcopy_flush_locked(be);
             upload_run_close_locked(be->cmd_buf);
+            if (be->buf_copies) {
+                bufcopy_stats::g_encoders.fetch_add(1, std::memory_order_relaxed);
+                // GPU profile: the copies become a unit of their own instead of adding to the unit after them.
+                if (bc_wanted(be->cmd_buf)) breadcrumb(be->cmd_buf, be->cmd_buf->cmd, "blit buffer copies");
+                be->buf_copies = 0;
+                be->last_src = be->last_dst = VK_NULL_HANDLE;
+            }
         }));
 

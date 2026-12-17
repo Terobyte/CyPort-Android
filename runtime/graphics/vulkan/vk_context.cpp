@@ -360,6 +360,15 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         *query_tail = &eds3_feat;
         query_tail = &eds3_feat.pNext;
     }
+    // Primitive restart on list topologies (Metal restarts every indexed draw at 0xFFFF / 0xFFFFFFFF; without it a
+    // restart index in a triangle list is fetched as vertex 0xFFFFFFFF, 64 GiB past a 16-byte vertex buffer).
+    const bool lr_ext = avail_set.count(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME) != 0;
+    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT lr_feat{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT};
+    if (lr_ext) {
+        *query_tail = &lr_feat;
+        query_tail = &lr_feat.pNext;
+    }
     // Graphics pipeline libraries (DXVK's answer to compile stutter): each shader stage compiled once as a library,
     // pipelines linked from them in milliseconds (metal_runtime_pso_gpl.inl).
     const bool gpl_ext = avail_set.count(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME) != 0 &&
@@ -402,7 +411,9 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         query_tail = &rq_feat.pNext;
     }
     VkPhysicalDeviceFeatures2 feat2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-    feat2.pNext = &vk12;
+    VkPhysicalDeviceVulkan11Features vk11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    vk11.pNext = &vk12;
+    feat2.pNext = &vk11;
     vkGetPhysicalDeviceFeatures2(physical_device_, &feat2);
 
     has_dynamic_rendering_ = (vk13.dynamicRendering == VK_TRUE);
@@ -477,6 +488,11 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
     enable_feat2.features.depthClamp = feat2.features.depthClamp;          // MTL setDepthClipMode:Clamp
     has_depth_bias_clamp_ = feat2.features.depthBiasClamp == VK_TRUE;
     has_depth_clamp_ = feat2.features.depthClamp == VK_TRUE;
+    // Diagnostic (DEVICE_LOST hunt): out-of-range buffer reads, e.g. a shader indexing past the clamped range of a
+    // constant buffer bound as a UBO, become defined (zero or in-bounds) instead of undefined.
+    enable_feat2.features.robustBufferAccess = robust_buffer_on_ ? feat2.features.robustBufferAccess : VK_FALSE;
+    CYP_LOGI(kTag, "robustBufferAccess=%u -> %s", feat2.features.robustBufferAccess,
+             enable_feat2.features.robustBufferAccess ? "ON (diagnostic marker)" : "off");
     enable_feat2.features.dualSrcBlend = feat2.features.dualSrcBlend;  // MTLBlendFactorSource1*, [[color(0), index(1)]]
     has_dual_src_blend_ = feat2.features.dualSrcBlend == VK_TRUE;
     CYP_LOGI(kTag, "Blend: dualSrcBlend=%u", feat2.features.dualSrcBlend);
@@ -564,6 +580,17 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         dev_exts.push_back(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
         has_dyn_depth_clamp_ = true;
     }
+    VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT en_lr{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRIMITIVE_TOPOLOGY_LIST_RESTART_FEATURES_EXT};
+    if (lr_ext && lr_feat.primitiveTopologyListRestart) {
+        en_lr.primitiveTopologyListRestart = VK_TRUE;
+        *enable_tail = &en_lr;
+        enable_tail = &en_lr.pNext;
+        dev_exts.push_back(VK_EXT_PRIMITIVE_TOPOLOGY_LIST_RESTART_EXTENSION_NAME);
+        has_list_restart_ = true;
+    }
+    CYP_LOGI(kTag, "Primitive restart on lists (VK_EXT_primitive_topology_list_restart): %s",
+             has_list_restart_ ? "available" : "unavailable (restart indices in triangle lists are fetched as vertices)");
     VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR en_exec{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
     if (exec_ext && exec_feat.pipelineExecutableInfo) {
@@ -609,15 +636,16 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
         const bool layout_ok = vk12.uniformBufferStandardLayout == VK_TRUE || vk12.scalarBlockLayout == VK_TRUE;
         const bool range_ok = props.limits.maxUniformBufferRange >= 65536u &&
                               props.limits.minUniformBufferOffsetAlignment <= 256u;
-        if (driver_is_qualcomm_ && pd_ext && layout_ok && range_ok) {
+        if ((driver_is_qualcomm_ || ubo_cbuffers_any_driver_) && pd_ext && layout_ok && range_ok) {
             dev_exts.push_back(VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
             en12.uniformBufferStandardLayout = vk12.uniformBufferStandardLayout;
             ubo_cbuffers_ = true;
         }
-        CYP_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u push_descriptor=%u "
+        CYP_LOGI(kTag, "Constant buffers as UBOs: Qualcomm driver=%u any driver (cyport_turnip_ubo)=%u push_descriptor=%u "
                  "uniformBufferStandardLayout=%u scalarBlockLayout=%u maxUniformBufferRange=%u "
                  "minUniformBufferOffsetAlignment=%llu -> %s",
-                 driver_is_qualcomm_ ? 1u : 0u, pd_ext ? 1u : 0u, vk12.uniformBufferStandardLayout,
+                 driver_is_qualcomm_ ? 1u : 0u, ubo_cbuffers_any_driver_ ? 1u : 0u, pd_ext ? 1u : 0u,
+                 vk12.uniformBufferStandardLayout,
                  vk12.scalarBlockLayout, props.limits.maxUniformBufferRange,
                  static_cast<unsigned long long>(props.limits.minUniformBufferOffsetAlignment),
                  ubo_cbuffers_ ? "ON" : "off (needs all of them)");
@@ -681,7 +709,13 @@ bool VkContext::init(ANativeWindow* window, uint32_t width, uint32_t height, con
              avail_set.count("VK_KHR_ray_tracing_position_fetch") ? 1u : 0u,
              rt_ext ? as_feat.accelerationStructure : 0u, rt_ext ? rq_feat.rayQuery : 0u,
              ray_query_requested_ ? 1u : 0u, has_ray_query_ ? 1u : 0u);
-    enable_feat2.pNext = &en12;
+    // 16-bit storage: LSFG's native fp16 SPIR-V (cyport_lsfg_fp16, P39) may declare it; enabling is harmless.
+    VkPhysicalDeviceVulkan11Features en11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    en11.storageBuffer16BitAccess = vk11.storageBuffer16BitAccess;
+    en11.uniformAndStorageBuffer16BitAccess = vk11.uniformAndStorageBuffer16BitAccess;
+    en11.storagePushConstant16 = vk11.storagePushConstant16;
+    en11.pNext = &en12;
+    enable_feat2.pNext = &en11;
 
     float q_prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};

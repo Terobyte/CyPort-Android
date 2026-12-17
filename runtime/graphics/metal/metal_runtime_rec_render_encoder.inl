@@ -42,6 +42,79 @@ struct PassAttList {
 
 // parallel: root of a parallelRenderCommandEncoder. Its render pass is begun with SECONDARY_COMMAND_BUFFERS
 // contents: the sub-encoders record into secondary command buffers, executed in creation order at its end.
+// CYP_PROBE_SKIP (marker cyport_probe_skip, 2026-12-16): in AS-12 the 256x256 (8 passes/frame, 2 views) and 512x512
+// (4 passes, 1 view) RGBA8 targets with 3 colours + depth are G-buffer views drawn with the main material shaders:
+// ~2000 draws, 2.1 M vertices, 5.8-7.3 ms of GPU in every window (log cyport_20261216_065606). What they show is not
+// known yet. off: never draw them (what disappears on screen says what they are). half: draw them every other frame
+// and keep the old content (the decision is taken at the view's clearing pass and kept in the texture for its LOAD
+// continuation passes; with 2 views into one texture per frame the second view's content is what both readers get on
+// skipped frames). half512: half, only the 512x512 target (one view per frame: no such mix-up).
+// A skipped pass returns before the Vulkan render pass begins: in_render_pass stays false, its draws are dropped.
+namespace probe_skip {
+int mode() {
+    static const int m = [] {
+        const char* e = std::getenv("CYP_PROBE_SKIP");
+        if (!e || !*e) return 0;
+        if (std::strcmp(e, "off") == 0) return 1;
+        if (std::strcmp(e, "half") == 0) return 2;
+        if (std::strcmp(e, "half512") == 0) return 3;
+        if (std::strcmp(e, "off960") == 0) return 4;  // off + the 960x540 A2R10G10B10 G-buffer view (diagnostic)
+        if (std::strcmp(e, "off960x") == 0) return 5;  // off960 + the rest of that view's 960x540 work (0.1.341)
+        return 0;
+    }();
+    return m;
+}
+std::atomic<uint64_t> g_seen{0}, g_skipped{0};
+// off960x: present count + 1 of the last frame whose 960x540 G-buffer view was skipped (0 = never). The other work of
+// that view (lighting / composite passes and grid dispatches of exactly 960x540) is skipped only while it is recent:
+// in a frame without that view nothing is touched.
+std::atomic<uint64_t> g_v960_at1{0};
+std::atomic<uint64_t> g_x_pass{0}, g_x_disp{0};
+bool v960_recent() {
+    const uint64_t a = g_v960_at1.load(std::memory_order_relaxed);
+    return a != 0 && g_present_count.load(std::memory_order_relaxed) + 1 <= a + 2;
+}
+// The other render passes of the view: any non-swapchain pass whose extent is 960x540.
+bool skip_x_pass(bool swap, VkExtent2D ext, const RtSignature& sig, uint32_t n_color) {
+    if (mode() != 5 || swap || ext.width != 960 || ext.height != 540 || !v960_recent()) return false;
+    const uint64_t n = g_x_pass.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 24 || (n & 0xFFFu) == 0) {
+        CYP_LOGI(kTag, "probe_skip(off960x): pass #%llu skipped: 960x540 fmt0=%d n_color=%u ds=%d",
+                 static_cast<unsigned long long>(n), static_cast<int>(sig.color[0]), n_color, static_cast<int>(sig.ds));
+    }
+    return true;
+}
+bool skip_pass(CypMTLRenderPassColorAttachment* const* catts, const RtSignature& sig, uint32_t n_color, bool has_ds,
+               bool swap, VkExtent2D ext) {
+    const int m = mode();
+    if (m == 0 || swap || !has_ds || n_color < 3 || !catts[0] || !catts[0]->texture) return false;
+    // off960 (diagnostic, 12-16): in the heavy part of AS-12 a second full scene view renders at 960x540 next to the
+    // 853x480 main one (G-buffer A2R10G10B10 + 3 more, compute 03cb/5a84 twice per frame): a mirror? Skip its G-buffer.
+    const bool v960 = (m == 4 || m == 5) && sig.color[0] == VK_FORMAT_A2R10G10B10_UNORM_PACK32 && ext.width == 960 && ext.height == 540;
+    if (sig.color[0] != VK_FORMAT_R8G8B8A8_UNORM && !v960) return false;
+    const bool s256 = ext.width == 256 && ext.height == 256;
+    if (v960 || (m == 5 && sig.color[0] == VK_FORMAT_A2R10G10B10_UNORM_PACK32 && ext.width == 960 && ext.height == 540)) {
+        g_v960_at1.store(g_present_count.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+    }
+    const bool s512 = ext.width == 512 && ext.height == 512;
+    if (!(s256 || s512 || v960) || (m == 3 && !s512)) return false;
+    CypMTLTexture* t = catts[0]->texture;
+    bool skip = true;
+    if (m == 2 || m == 3) {
+        if (catts[0]->load_action == 2) t->probe_skip = (g_present_count.load(std::memory_order_relaxed) & 1) ? 1 : 2;
+        skip = t->probe_skip == 1;
+    }
+    const uint64_t n = g_seen.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t k = g_skipped.fetch_add(skip ? 1 : 0, std::memory_order_relaxed) + (skip ? 1 : 0);
+    if (n <= 4 || (n & 0xFFFu) == 0) {
+        CYP_LOGI(kTag, "probe_skip(%s): %llu passes seen, %llu skipped | last %ux%u load=%llu", m == 1 ? "off" : m == 2 ? "half" : m == 3 ? "half512" : m == 4 ? "off960" : "off960x",
+                 static_cast<unsigned long long>(n), static_cast<unsigned long long>(k), ext.width, ext.height,
+                 static_cast<unsigned long long>(catts[0]->load_action));
+    }
+    return skip;
+}
+}  // namespace probe_skip
+
 void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor* rpd, bool parallel) {
     auto* enc = static_cast<CypMTLRenderCommandEncoder*>(objc::alloc_object(g_cls_render_enc, sizeof(CypMTLRenderCommandEncoder)));
     enc->cmd_buf = cb;
@@ -206,6 +279,8 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
     const uint32_t n_color = sig.color_count();
     // Skinning statistics (skin_stats): G-buffer = depth + 3 or more colors, depth only = shadow maps / depth passes.
     enc->pass_kind = (dsv != VK_NULL_HANDLE && n_color >= 3) ? 1 : (dsv != VK_NULL_HANDLE && n_color == 0) ? 2 : 0;
+    if (probe_skip::skip_pass(catts.data(), sig, n_color, dsv != VK_NULL_HANDLE, swap_tex != nullptr, ext)) return enc;
+    if (probe_skip::skip_x_pass(swap_tex != nullptr, ext, sig, n_color)) return enc;
 
     enc->is_swapchain_pass = swap_tex != nullptr;
     if (swap_tex) {
@@ -263,6 +338,7 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
             }
         }
     }
+    liveness::on_pass(cb, enc, catts.data(), kMaxColorAttachments, da, sa, ext);
     if (swap_tex) {
         HeldExclusively ex(lock);
         ++cb->swap_passes;
@@ -377,6 +453,32 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
                             VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
                             VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    // EXPERIMENT cyport_rp_narrow_deps (core_state.inl, g_rp_narrow): directly after another game render pass of this
+    // VkCommandBuffer with no memory-writing command recorded since its end and no shader writes in it, nothing this
+    // pass could fetch as indirect arguments, indices or vertices was written since the previous pass began, whose
+    // own deps[0] waited for every earlier write with these stages: drop them (no CP wait on Turnip).
+    bool rp_narrowed = false;
+    if (g_rp_narrow) {
+        if (cb->rpn_cmd != VK_NULL_HANDLE && cb->rpn_cmd == cb->cmd) {
+            bool writes = cb->rpn_prev_writes || heapmem::g_alias.load(std::memory_order_relaxed);
+            if (rpn_gen_now(cb->cmd) != cb->rpn_gen) {
+                g_rpn_kept_cmds.fetch_add(1, std::memory_order_relaxed);
+            } else if (writes) {
+                g_rpn_kept_writes.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                rp_narrowed = true;
+                g_rpn_narrowed.fetch_add(1, std::memory_order_relaxed);
+                deps[0].dstStageMask &= ~(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT);
+                deps[0].dstAccessMask &= ~(VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT |
+                                           VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT);
+            }
+        }
+        cb->rpn_cmd = VK_NULL_HANDLE;
+        // This pass's own writes: attachments that are textures over a buffer count as buffer writes.
+        bool att_buf = false;
+        for (CypMTLTexture* t : att_tex) att_buf |= t->tbuf_backing != nullptr || t->tbuf_vk != VK_NULL_HANDLE;
+        cb->rpn_pass_writes.store(att_buf, std::memory_order_relaxed);
+    }
     deps[1].srcSubpass = 0;
     deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
     deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | kDsStages;
@@ -414,6 +516,7 @@ void* cb_render_encoder_impl(CypMTLCommandBuffer* cb, CypMTLRenderPassDescriptor
                                      static_cast<uint32_t>(ad.stencilStoreOp), static_cast<uint32_t>(ad.initialLayout),
                                      static_cast<uint32_t>(ad.finalLayout)});
     }
+    if (rp_narrowed) rp_key.push_back(0x4E415252u);  // "NARR": its own VkRenderPass (other deps[0]); absent otherwise
     VkRenderPass rp = VK_NULL_HANDLE;
     {
         std::lock_guard rp_lock(g_rp_fb_mtx);
@@ -563,3 +666,4 @@ void* cb_render_encoder(CypMTLCommandBuffer* cb, objc::SEL, CypMTLRenderPassDesc
 }
 
 #include "metal_runtime_rec_render_bindings.inl"
+#include "metal_runtime_diag_bounds_cull.inl"

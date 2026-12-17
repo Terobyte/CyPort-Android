@@ -68,6 +68,8 @@ int main(int argc, char** argv) {
     if (std::getenv("CYP_CORPUS_SG_ACTIVE_SOURCE")) cyport::gfx::metal::set_subgroup_inactive_source_unsafe(true);
     // CYP_CORPUS_CLIP_EMUL=1: clip distances emulated (driver without shaderClipDistance, Mali).
     if (std::getenv("CYP_CORPUS_CLIP_EMUL")) cyport::gfx::metal::set_clip_distance_emulated(true);
+    // CYP_CORPUS_WILD_HI=<hex>: pointer guard limit in 4 GiB units (Adreno: 50).
+    if (const char* w = std::getenv("CYP_CORPUS_WILD_HI")) cyport::gfx::metal::set_wild_addr_limit_hi(static_cast<uint32_t>(std::strtoul(w, nullptr, 16)));
     fs::path in_dir = argv[1];
     fs::path out_dir = argv[2];
     std::string filter = argc > 3 ? argv[3] : "";

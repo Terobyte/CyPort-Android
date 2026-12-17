@@ -137,6 +137,7 @@
             enc->vb_buf[idx] = vb;
             enc->vb_off[idx] = vo;
             enc->vb_base_off[idx] = vo;
+            enc->vb_end[idx] = vo + len;
             enc_set_vertex_stride(enc, stride, idx);
         }));
     objc::register_method(g_cls_render_enc, "setVertexBuffers:offsets:withRange:",
@@ -159,6 +160,7 @@
             enc->vb_buf[idx] = vb;
             enc->vb_off[idx] = vo;
             enc->vb_base_off[idx] = vo;
+            enc->vb_end[idx] = vo + len;
             enc->vb_stride[idx] = 0;
         }));
     objc::register_method(g_cls_render_enc, "setVertexTexture:atIndex:",
@@ -309,12 +311,15 @@
         reinterpret_cast<objc::IMP>(+[](CypMTLRenderCommandEncoder* enc, objc::SEL, uint64_t prim, CypMTLBuffer* ibuf, uint64_t ioff) {
             if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
                 !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE) return;
+            if (bisect_skip_render(enc)) return;
+            liveness::on_draw(enc);
             VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : render_pso_main_pipeline(enc->active_pso);
             if (pipe == VK_NULL_HANDLE) return;
             bool ready = ensure_bindless_infra();
             PushConstantsData pc{};
             if (ready) {
                 resolve_draw_push_constants(enc, pc);
+                if (bd_pred_skip(enc, pc, 0)) return;
             }
             probe_log_draw(enc, "drawIndirect");
             RecGuard rg(enc->rec);
@@ -324,7 +329,9 @@
             if (!cmd_set_primitive_type(enc->rec, prim, enc->active_pso && !enc->active_pso->rasterization_enabled)) return;
             apply_raster_state_locked(enc);
             bind_vertex_buffers_locked(enc);
+            const draw_fence::Decision fence = draw_fence_pre_locked(enc, false, draw_fence::kIndirect, 1);
             vkCmdDrawIndirect(enc->rec->cmd, ibuf->vk_buf.buffer, ioff, 1, 16);
+            draw_fence_locked(enc, fence);
             draw_breadcrumb_locked(enc, "drawIndirect", 0, 0, 0, 0, nullptr, 0, 0);
             ++enc->prof_draws;
         }));
@@ -341,12 +348,15 @@
             if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
                 !ibuf || ibuf->vk_buf.buffer == VK_NULL_HANDLE ||
                 !indbuf || indbuf->vk_buf.buffer == VK_NULL_HANDLE) return;
+            if (bisect_skip_render(enc)) return;
+            liveness::on_draw(enc);
             VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : render_pso_main_pipeline(enc->active_pso);
             if (pipe == VK_NULL_HANDLE) return;
             bool ready = ensure_bindless_infra();
             PushConstantsData pc{};
             if (ready) {
                 resolve_draw_push_constants(enc, pc);
+                if (bd_pred_skip(enc, pc, 0)) return;
             }
             VkIndexType vk_it = (itype == 0) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             probe_log_draw(enc, "drawIndexedIndirect");
@@ -356,10 +366,16 @@
             }
             if (!cmd_set_primitive_type(enc->rec, prim, enc->active_pso && !enc->active_pso->rasterization_enabled)) return;
             apply_raster_state_locked(enc);
+            if (ioff >= ibuf->vk_buf.size) {
+                g_oob_ib.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
             bind_index_buffer_locked(enc, ibuf->vk_buf.buffer, ioff, vk_it);
             bind_vertex_buffers_locked(enc);
+            const draw_fence::Decision fence = draw_fence_pre_locked(enc, true, draw_fence::kIndirect, 1);
             vkCmdDrawIndexedIndirect(enc->rec->cmd, indbuf->vk_buf.buffer, indoff, 1, 20);
             // Count 0: the index count is in the indirect arguments; the dump still checks the index buffer is live.
+            draw_fence_locked(enc, fence);
             draw_breadcrumb_locked(enc, "drawIndexedIndirect", 0, 0, 0, 0, ibuf, ioff,
                                    vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
             ++enc->prof_draws;

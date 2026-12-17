@@ -7,12 +7,57 @@
 // --- Vertex input: MTLVertexDescriptor -> VkPipelineVertexInputStateCreateInfo ---------------------------
 // Input Locations a translated vertex shader reads (non-BuiltIn Input variables) and their numeric class; for a
 // fragment shader, its varying inputs and their interpolation (frag_input_*).
+// cyport_rp_narrow_deps: true when the module cannot write buffer or image memory. Conservative: an unparsable module,
+// any atomic, any OpImageWrite, or any store / memory copy whose target pointer has a storage class other than
+// Function / Private / Workgroup / Input / Output counts as a write.
+bool spirv_no_mem_writes(const std::vector<uint32_t>& spv) {
+    if (spv.size() < 5) return false;
+    auto writable_class = [](uint32_t sc) {
+        return sc == 2 /*Uniform*/ || sc == 5 /*CrossWorkgroup*/ || sc == 8 /*Generic*/ || sc == 11 /*Image*/ ||
+               sc == 12 /*StorageBuffer*/ || sc == 5349 /*PhysicalStorageBuffer*/ || sc > 12;
+    };
+    std::unordered_set<uint32_t> wtypes, wptrs;
+    // Pass 1: pointer types into writable memory, then every value of such a type (result type operand a[0]).
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
+        if (wc == 0 || i + wc > spv.size()) return false;
+        const uint32_t* a = &spv[i + 1];
+        switch (op) {
+            case 32:  // OpTypePointer
+            case 39:  // OpTypeForwardPointer
+                if (wc >= 3 && writable_class(a[1])) wtypes.insert(a[0]);
+                break;
+            // No result type operand: their first word may equal a pointer type id.
+            case 5: case 6: case 15: case 16: case 71: case 72: case 331: case 332: case 5632: case 5633:
+                break;
+            default:
+                if (wc >= 3 && wtypes.count(a[0])) wptrs.insert(a[1]);
+                break;
+        }
+        i += wc;
+    }
+    // Pass 2: writes.
+    for (size_t i = 5; i < spv.size();) {
+        const uint32_t op = spv[i] & 0xFFFF, wc = spv[i] >> 16;
+        const uint32_t* a = &spv[i + 1];
+        if ((op == 62 || op == 63 || op == 64) && wc >= 2 && wptrs.count(a[0])) return false;  // OpStore / OpCopyMemory*
+        if (op >= 228 && op <= 242) return false;                                    // OpAtomicStore .. OpAtomicXor
+        if (op == 318 || op == 319 || op == 5614 || op == 5615 || op == 6035) return false;  // flag / float atomics
+        if (op == 99) return false;                                                  // OpImageWrite
+        i += wc;
+    }
+    return true;
+}
+
 void scan_spirv_vertex_inputs(const std::vector<uint32_t>& spv, CypMTLFunction* fn) {
+    fn->spv_no_mem_writes = g_rp_narrow && (fn->meta.stage == ShaderStage::Vertex ||
+                                            fn->meta.stage == ShaderStage::Fragment) && spirv_no_mem_writes(spv);
     fn->vertex_input_mask = fn->vertex_input_int_mask = fn->vertex_input_sint_mask = 0;
     fn->frag_input_mask = fn->frag_input_int_mask = fn->frag_input_flat_mask = 0;
     fn->frag_input_noperspective_mask = fn->frag_input_centroid_mask = fn->frag_input_sample_mask = 0;
     // EXP kExpQcomUboCbuffers: which push-descriptor UBO bindings the module reads (bound at every draw / dispatch).
     fn->ubo_mask = ubo_cbuffers() ? spirv_ubo_binding_mask(spv) : 0u;
+    fn->resolve = spirv_resolve_chains(spv);
     const bool fragment = fn->meta.stage == ShaderStage::Fragment;
     if (spv.size() < 5 || (fn->meta.stage != ShaderStage::Vertex && !fragment)) return;
     std::unordered_map<uint32_t, uint32_t> loc, ptr_pointee, vec_comp, int_sign;

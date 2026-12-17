@@ -260,6 +260,20 @@ bool AirLowering::begin() {
         if (!rt_link(mod, linked ? *linked : kNoLinked, out_error, linked_uses)) return false;
     }
     hoist_uniform_constant_loads(mod, fn.name);
+    if (!mod.resolved_ptrs.empty()) {
+        // The AIR loads one address several times (no CSE): one entry per distinct chain.
+        std::string tag = kResolveTag;
+        std::unordered_map<std::string, uint32_t> chain_k;
+        for (const AirModule::ResolvedPtr& r : mod.resolved_ptrs) {
+            const std::string e = std::to_string(r.slot) + "," + std::to_string(r.depth) + "," +
+                                  std::to_string(r.off[0]) + "," + std::to_string(r.off[1]) + "," +
+                                  std::to_string(r.off[2]) + ";";
+            auto [it, fresh] = chain_k.emplace(e, static_cast<uint32_t>(chain_k.size()));
+            if (fresh) tag += e;
+            resolved_k[r.val_idx] = it->second;
+        }
+        spv.add_source_extension(tag);
+    }
     spv.add_capability(kSpvCapShader);
     spv.add_capability(kSpvCapInt64);
     spv.add_capability(kSpvCapInt16);
@@ -292,7 +306,8 @@ void AirLowering::declare_types() {
     // members. bufs_a = [[buffer(0..7)]] of the vertex / compute stage, bufs_b = those of the fragment stage: the
     // preamble reads them from the constant file instead of loading them from the StageArgs table, one memory round
     // less per draw on the argument-buffer pointer chain.
-    pc_members = std::vector<uint32_t>(kPcFirstInlineBuf + 2 * kPcInlineBufs, t_u64);
+    // CYP_RESOLVE_PTRS members follow (kPcResolvedBdaA .. kPcMembers); every module declares the full 256 bytes.
+    pc_members = std::vector<uint32_t>(kPcMembers, t_u64);
     t_pc_struct = spv.type_struct(pc_members);
     spv.add_decorate(t_pc_struct, kSpvDecBlock);
     for (uint32_t m = 0; m < pc_members.size(); ++m) spv.add_member_decorate(t_pc_struct, m, kSpvDecOffset, {m * 8});

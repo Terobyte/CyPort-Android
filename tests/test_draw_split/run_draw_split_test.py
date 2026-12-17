@@ -34,16 +34,19 @@ def build() -> Path:
     zig = shutil.which("zig")
     if not zig:
         raise SystemExit("zig not found")
-    WORK.mkdir(parents=True, exist_ok=True)
+    # Windows keeps its cross target; elsewhere (macOS, Linux) the test runs natively.
+    target = ["-target", "x86_64-windows-gnu"] if sys.platform == "win32" else []
+    work = WORK if sys.platform == "win32" else WORK / "host"
+    work.mkdir(parents=True, exist_ok=True)
     objs = []
     for name in ("gtest-all", "gtest_main"):
-        obj = WORK / f"{name}.o"
+        obj = work / f"{name}.o"
         if not obj.exists():
-            run([zig, "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O2", "-I", GTEST / "include", "-I", GTEST,
+            run([zig, "c++", *target, "-std=c++20", "-O2", "-I", GTEST / "include", "-I", GTEST,
                  "-c", GTEST / "src" / f"{name}.cc", "-o", obj])
         objs.append(obj)
-    exe = WORK / "draw_split_test.exe"
-    run([zig, "c++", "-target", "x86_64-windows-gnu", "-std=c++20", "-O1", "-Wall", "-Wextra", "-I", GTEST / "include",
+    exe = work / ("draw_split_test.exe" if sys.platform == "win32" else "draw_split_test")
+    run([zig, "c++", *target, "-std=c++20", "-O1", "-Wall", "-Wextra", "-I", GTEST / "include",
          TEST_DIR / "draw_split_test.cpp", *objs, "-o", exe])
     return exe
 

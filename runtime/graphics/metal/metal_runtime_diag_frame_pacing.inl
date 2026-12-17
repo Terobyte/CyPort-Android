@@ -8,6 +8,10 @@ struct Present {
     uint64_t frame = 0;
     int64_t ns = 0;          // CLOCK_MONOTONIC (VkContext::now_ns)
     uint64_t alloc_ns = 0;   // VkContext::alloc_busy_ns() at that present
+    uint64_t gpu_ns = 0;     // g_stat_gpu_busy_ns at that present (GPU busy time so far)
+    uint64_t draws = 0;      // g_total_draw_count at that present (draws recorded so far)
+    int64_t cpu_ns = -1;     // busiest hinted thread's CPU time in this frame (perf_hint), -1 = not sampled
+    int32_t cpu_tid = 0;
 };
 Present g_ring[kRing];
 uint64_t g_last_frame = 0;
@@ -41,8 +45,23 @@ void on_present(uint64_t frame, int64_t now) {
             }
         }
     }
-    g_ring[frame % kRing] = Present{frame, now, busy};
+    g_ring[frame % kRing] = Present{frame, now, busy, g_stat_gpu_busy_ns.load(std::memory_order_relaxed),
+                                    g_total_draw_count.load(std::memory_order_relaxed), -1, 0};
     g_last_frame = frame;
+}
+
+// After perf_hint::on_present of the same present: the busiest thread's CPU time of frame `frame`, when sampled.
+void note_cpu(uint64_t frame) {
+    static uint64_t s_gen = 0;
+    int64_t ns = 0;
+    int32_t tid = 0;
+    uint64_t gen = 0;
+    if (!vk::perf_hint::last_cpu_sample(&ns, &tid, &gen) || gen == s_gen) return;
+    s_gen = gen;
+    Present& p = g_ring[frame % kRing];
+    if (p.frame != frame) return;
+    p.cpu_ns = ns;
+    p.cpu_tid = tid;
 }
 
 // The frame a call that returned at `t` delayed: the first present after it (0 = not in the ring).
@@ -60,6 +79,79 @@ uint64_t frame_after(int64_t t, int64_t* interval_ns) {
         }
     }
     return 0;
+}
+
+// "Frame times" line: present-to-present intervals of frames (from, to] from the ring: median, 1% low (99th
+// percentile interval), the longest frame and the worst 1 s of the window, so a bench sees dips, not only the mean.
+void log_frame_times(uint64_t from, uint64_t to) {
+    std::vector<int64_t> iv;
+    iv.reserve(static_cast<size_t>(std::min<uint64_t>(to - from, kRing)));
+    for (uint64_t f = (to > from + kRing - 1 ? to - kRing + 1 : from + 1); f <= to; ++f) {
+        const Present& p = g_ring[f % kRing];
+        const Present& q = g_ring[(f - 1) % kRing];
+        if (f < 2 || p.frame != f || q.frame != f - 1) continue;
+        iv.push_back(p.ns - q.ns);
+    }
+    if (iv.size() < 8) return;
+    // Worst 1 s: fewest frames presented in any 1 s span that starts at a present.
+    double worst_1s = 1e9;
+    {
+        // Window [i, j): whole frames that fit in 1 s, plus the fraction of the next one.
+        size_t j = 0;
+        int64_t acc = 0;
+        for (size_t i = 0; i < iv.size(); ++i) {
+            if (j < i) j = i, acc = 0;
+            while (j < iv.size() && acc + iv[j] <= 1'000'000'000) acc += iv[j++];
+            if (j == iv.size()) break;
+            const double frames =
+                static_cast<double>(j - i) + static_cast<double>(1'000'000'000 - acc) / static_cast<double>(iv[j]);
+            worst_1s = std::min(worst_1s, frames);
+            if (j > i) acc -= iv[i];
+        }
+    }
+    std::vector<int64_t> s = iv;
+    std::sort(s.begin(), s.end());
+    auto at = [&](double q) { return s[std::min(s.size() - 1, static_cast<size_t>(q * static_cast<double>(s.size())))]; };
+    auto fps = [](int64_t ns) { return ns > 0 ? 1e9 / static_cast<double>(ns) : 0.0; };
+    // Long frames (>= 50 ms) of the window: GPU busy time between the two presents (~ the GPU work of that frame,
+    // since presents follow the GPU), draws recorded meanwhile, and the frames on each side. GPU ~ the interval:
+    // a heavy GPU frame; GPU well below it: the GPU waited (game/CPU); a short next frame: presents bunched up.
+    {
+        std::string lf;
+        int n_lf = 0;
+        const uint64_t f0 = to > from + kRing - 1 ? to - kRing + 1 : from + 1;
+        for (uint64_t f = std::max<uint64_t>(f0, 3); f <= to && n_lf < 10; ++f) {
+            const Present& p = g_ring[f % kRing];
+            const Present& q = g_ring[(f - 1) % kRing];
+            const Present& r = g_ring[(f - 2) % kRing];
+            if (p.frame != f || q.frame != f - 1 || r.frame != f - 2 || p.ns - q.ns < kLongNs) continue;
+            const Present& nx = g_ring[(f + 1) % kRing];
+            const double next_ms = (f < to && nx.frame == f + 1) ? static_cast<double>(nx.ns - p.ns) * 1e-6 : -1.0;
+            char b[200];
+            std::snprintf(b, sizeof(b), "%s%.0f ms (gpu %.1f, cpu %.1f tid %d, draws %llu, prev %.0f, next %.0f)",
+                          n_lf ? ", " : "", static_cast<double>(p.ns - q.ns) * 1e-6,
+                          static_cast<double>(p.gpu_ns - q.gpu_ns) * 1e-6,
+                          p.cpu_ns < 0 ? -1.0 : static_cast<double>(p.cpu_ns) * 1e-6, static_cast<int>(p.cpu_tid),
+                          static_cast<unsigned long long>(p.draws - q.draws), static_cast<double>(q.ns - r.ns) * 1e-6,
+                          next_ms);
+            lf += b;
+            ++n_lf;
+        }
+        if (n_lf) CYP_LOGI(kTag, "Long frames: %s", lf.c_str());
+    }
+    // Frames over 33.3 / 40 / 50 / 80 ms: a bench sums them over the whole run (the per-window 1% low is only local).
+    size_t over[4] = {0, 0, 0, 0};
+    for (int64_t v : iv) {
+        over[0] += v > 33'333'333;
+        over[1] += v > 40'000'000;
+        over[2] += v > 50'000'000;
+        over[3] += v > 80'000'000;
+    }
+    CYP_LOGI(kTag, "Frame times: %zu frames | median %.1f ms (%.1f fps) | 1%% low %.1f fps (p99 %.1f ms) | 0.1%% low %.1f fps "
+             "| longest %.1f ms (%.1f fps) | worst 1s %.1f fps | over 33/40/50/80 ms: %zu/%zu/%zu/%zu",
+             s.size(), static_cast<double>(at(0.5)) * 1e-6, fps(at(0.5)), fps(at(0.99)), static_cast<double>(at(0.99)) * 1e-6,
+             fps(at(0.999)), static_cast<double>(s.back()) * 1e-6, fps(s.back()), worst_1s > 1e8 ? 0.0 : worst_1s,
+             over[0], over[1], over[2], over[3]);
 }
 
 // "GPU allocator" line (docs/runtime-audit.md phase 3, M1/M3), with the M9 window: blocks held, ranges handed out, and
@@ -215,6 +307,8 @@ void log_frame_pacing(uint64_t frames_now, uint64_t draws_now) {
              static_cast<unsigned long long>(cur.h - prev.h), static_cast<unsigned long long>(cur.sh - prev.sh),
              static_cast<unsigned long long>(cur.ph - prev.ph), static_cast<unsigned long long>(cur.l - prev.l),
              static_cast<unsigned long long>(cur.sig - prev.sig));
+    alloc_log::log_frame_times(prev.frames, cur.frames);
+    frame_ts::log_window();
     log_device_thermal_state();
     log_cpu_threads_window(secs, df);
     stage0::log_window(secs, df);

@@ -489,12 +489,21 @@ bool AirLowering::waterfall_bf(const AirInst& bf) {
         };
         const int64_t ea = on_entry(ha), eb = on_entry(hb);
         if (ea < 0 || eb < 0 || term[p] < 0) return false;
-        const AirInst& pbr = mod.insts[static_cast<size_t>(term[p])];
-        if (pbr.rec_code != 11 || pbr.args.size() < 3 || pbr.args[0] == pbr.args[1]) return false;
-        const AirInst* g = pbr.args[2] < mod.values.size() ? def_of(pbr.args[2]) : nullptr;
+        // The guard is on the edge into H, or (CYP_WF_PREHEADER, 0.1.340) on the edge into an unconditional
+        // preheader p whose only predecessor branches on it (cs:03cb: lightList != 0, then %2348 -> H).
+        uint32_t target = H;
+        const AirInst* pbr = &mod.insts[static_cast<size_t>(term[p])];
+        if (pbr->rec_code == 11 && pbr->args.size() == 1 && pred[p].size() == 1 && (translator_env_switches() & 32u) &&
+            term[pred[p][0]] >= 0 && pred[p][0] != p) {
+            target = p;
+            pbr = &mod.insts[static_cast<size_t>(term[pred[p][0]])];
+        }
+        if (pbr->rec_code != 11 || pbr->args.size() < 3 || pbr->args[0] == pbr->args[1]) return false;
+        if (pbr->args[0] != target && pbr->args[1] != target) return false;
+        const AirInst* g = pbr->args[2] < mod.values.size() ? def_of(pbr->args[2]) : nullptr;
         if (!g || g->rec_code != 28 || g->args.size() < 2 || g->op_kind < 32 || g->op_kind > 41) return false;
         const Fact need = norm(lc->op_kind, static_cast<uint32_t>(ea), static_cast<uint32_t>(eb), cont_true);
-        const Fact have = norm(g->op_kind, g->args[0], g->args[1], pbr.args[0] == H);
+        const Fact have = norm(g->op_kind, g->args[0], g->args[1], pbr->args[0] == target);
         if (!same_fact(need, have)) return false;
     }
     return true;
@@ -522,6 +531,69 @@ bool AirLowering::call_simd_reduce_vertex(const AirInst& inst, const std::string
     return true;
 }
 
+// CYP_QUAD_REDUCE (translator_env_switches bit 8): fragment stage, an idempotent scalar reduction, and no other
+// SIMD-group / quad operation in the function than idempotent reductions and simd_is_helper_thread.
+bool AirLowering::quad_reduce_ok(uint16_t op, uint32_t rt) {
+    if (!(translator_env_switches() & 8u) || fn.stage != ShaderStage::Fragment) return false;
+    if (op != 360 && op != 359 && op != 357 && op != 354 && op != 356 && op != 353 && op != 358 && op != 355) {
+        return false;
+    }
+    if (rt != t_u32 && rt != t_f32 && rt != t_i32) return false;
+    if (quad_reduce_fn_ok_ < 0) {
+        bool ok = true;
+        for (const auto& ins : mod.insts) {
+            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
+            const std::string& n = mod.values[ins.callee_val_idx].name;
+            if (n.rfind("air.simd_", 0) != 0 && n.rfind("air.quad_", 0) != 0) continue;
+            if (n.rfind("air.simd_or.", 0) == 0 || n.rfind("air.simd_and.", 0) == 0 ||
+                n.rfind("air.simd_max.", 0) == 0 || n.rfind("air.simd_min.", 0) == 0 ||
+                n == "air.simd_is_helper_thread") {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        quad_reduce_fn_ok_ = ok ? 1 : 0;
+    }
+    return quad_reduce_fn_ok_ == 1;
+}
+
+// CYP_LANE_REDUCE (translator_env_switches bit 16): compute stage, an idempotent scalar reduction, no other SIMD-group
+// / quad operation in the function than idempotent reductions, and no used lane / SIMD-group index built-in. Metal
+// leaves SIMD-group membership undefined, so such a shader computes the same for a one-lane grouping; the index
+// built-ins are excluded because a two-level reduction (`if (lane == 0) tg[sg] = simd_max(x)`) would lose lanes.
+bool AirLowering::lane_reduce_ok(uint16_t op, uint32_t rt) {
+    if (!(translator_env_switches() & 16u) || fn.stage != ShaderStage::Compute) return false;
+    if (op != 360 && op != 359 && op != 357 && op != 354 && op != 356 && op != 353 && op != 358 && op != 355) {
+        return false;
+    }
+    if (rt != t_u32 && rt != t_f32 && rt != t_i32) return false;
+    if (lane_reduce_fn_ok_ < 0) {
+        bool ok = true;
+        for (const auto& pm : mod.param_meta) {
+            if (pm.unused) continue;
+            if (pm.semantic.find("simdgroup") != std::string::npos ||
+                pm.semantic.find("quadgroup") != std::string::npos) {
+                ok = false;
+                break;
+            }
+        }
+        for (const auto& ins : mod.insts) {
+            if (!ok) break;
+            if (ins.rec_code != 34 /* CALL */ || ins.callee_val_idx >= mod.values.size()) continue;
+            const std::string& n = mod.values[ins.callee_val_idx].name;
+            if (n.rfind("air.simd_", 0) != 0 && n.rfind("air.quad_", 0) != 0) continue;
+            if (n.rfind("air.simd_or.", 0) == 0 || n.rfind("air.simd_and.", 0) == 0 ||
+                n.rfind("air.simd_max.", 0) == 0 || n.rfind("air.simd_min.", 0) == 0) {
+                continue;
+            }
+            ok = false;
+        }
+        lane_reduce_fn_ok_ = ok ? 1 : 0;
+    }
+    return lane_reduce_fn_ok_ == 1;
+}
+
 // air.simd_or., air.simd_and., air.simd_xor., air.simd_max., air.simd_min., air.simd_sum.
 bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname) {
     if (!((cname.rfind("air.simd_or.", 0) == 0 || cname.rfind("air.simd_and.", 0) == 0 ||
@@ -541,8 +613,14 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
     else if (cname.rfind("air.simd_max.", 0) == 0) op = is_f ? 358 : (is_s ? 356 : 357);
     else if (cname.rfind("air.simd_min.", 0) == 0) op = is_f ? 355 : (is_s ? 353 : 354);
     else op = is_f ? 350 : 349;  // sum
-    spv.add_capability(61 /* GroupNonUniform */);
     uint32_t rt = map_type(inst.explicit_type);
+    if (lane_reduce_ok(op, rt)) {
+        // CYP_LANE_REDUCE: one-lane SIMD-group, the reduction is the value itself (as call_simd_reduce_vertex).
+        mod.values[inst.val_idx].spv_id = get_val(inst.args[0]);
+        mod.values[inst.val_idx].spv_type = rt;
+        return true;
+    }
+    spv.add_capability(61 /* GroupNonUniform */);
     uint32_t res = spv.alloc_id();
     const uint32_t val = get_val(inst.args[0]);
     // Identity of the reduction for the types the game reduces (u32 / i32 as u32, f32); 0 = none.
@@ -558,7 +636,46 @@ bool AirLowering::call_simd_reduce(const AirInst& inst, const std::string& cname
             default: break;
         }
     }
-    if (subgroup_clustered_supported() || ident == 0) {
+    if (quad_reduce_ok(op, rt)) {
+        // CYP_QUAD_REDUCE: the reduction over the pixel's 2x2 quad instead of its 32-lane SIMD-group. Metal leaves
+        // the SIMD-group membership of fragments undefined, so a shader whose only SIMD-group operations are
+        // idempotent reductions (or / and / min / max) gives the same pixels for any grouping, the quad included.
+        // The game's use is a material-layer scalarization, `m = simd_or(own); if (popcount(m) < 2) fast; else
+        // for each bit of m ...` (fs:8b3c / fs:51a4 / fs:7249): ir3 expands the clustered reduce into a broadcast
+        // and four getone loops per pixel; two quad swaps keep the quad uniform for derivatives at a fraction.
+        spv.add_capability(68 /* GroupNonUniformQuad */);
+        uint32_t cur = val;
+        for (uint32_t dir = 0; dir < 2; ++dir) {
+            const uint32_t sw = spv.alloc_id();
+            spv.emit_op(366 /* OpGroupNonUniformQuadSwap */, {rt, sw, spv.const_u32(3 /* Subgroup */), cur,
+                                                               spv.const_u32(dir)});
+            const uint32_t nx = (dir == 1) ? res : spv.alloc_id();
+            uint16_t bop = 0;
+            switch (op) {
+                case 360: bop = 197; /* OpBitwiseOr */ break;
+                case 359: bop = 199; /* OpBitwiseAnd */ break;
+                default: break;
+            }
+            if (bop != 0) {
+                spv.emit_op(bop, {rt, nx, cur, sw});
+            } else {
+                // umax 357 / umin 354 / smax 356 / smin 353 / fmax 358 / fmin 355 via compare + select.
+                const uint32_t c = spv.alloc_id();
+                uint16_t cmp = 0;
+                switch (op) {
+                    case 357: cmp = 172; /* OpUGreaterThan */ break;
+                    case 354: cmp = 176; /* OpULessThan */ break;
+                    case 356: cmp = 173; /* OpSGreaterThan */ break;
+                    case 353: cmp = 177; /* OpSLessThan */ break;
+                    case 358: cmp = 186; /* OpFOrdGreaterThan */ break;
+                    default: cmp = 184; /* OpFOrdLessThan */ break;
+                }
+                spv.emit_op(cmp, {t_bool, c, cur, sw});
+                spv.emit_op(169 /* OpSelect */, {rt, nx, c, cur, sw});
+            }
+            cur = nx;
+        }
+    } else if (subgroup_clustered_supported() || ident == 0) {
         // Reduction over the 32-lane SIMD-group (consecutive wave lanes), see var_sg_lane.
         spv.add_capability(67 /* GroupNonUniformClustered */);
         spv.emit_op(op, {rt, res, spv.const_u32(3 /* Subgroup */), 3 /* ClusteredReduce */, val,

@@ -437,6 +437,8 @@ private:
         uint32_t delta = 0;
     };
     std::unordered_map<uint32_t, UboRoot> ubo_roots;
+    // CYP_RESOLVE_PTRS: load value -> index into mod.resolved_ptrs (read from push constants / the resolved table).
+    std::unordered_map<uint32_t, uint32_t> resolved_k;
     uint32_t ubo_slot_var[kPcInlineBufs]{};  // declared in declare_stage_interface (interface list), 0 = none
     void declare_ubo_blocks();
     uint32_t t_ptr_ubo_u32{};  // Uniform uint* (scalar layout, ArrayStride 4)
@@ -592,6 +594,7 @@ private:
     void emit_local_gep(const AirInst& gi);
     void refresh_local_ptr(uint32_t vid, int depth);
     uint32_t ensure_u64(uint32_t spv_id, uint32_t air_tid);
+    uint32_t ensure_s64(uint32_t spv_id, uint32_t air_tid);  // i32 sign-extended (GEP indices)
     void resolve_ce(uint32_t vid);
     void lower_gep(const AirInst& inst);
     void lower_load(const AirInst& inst);
@@ -700,6 +703,10 @@ private:
     bool call_tan(const AirInst& inst, const std::string& cname);
     bool call_reverse_bits(const AirInst& inst, const std::string& cname);
     bool call_simd_reduce_vertex(const AirInst& inst, const std::string& cname);
+    bool quad_reduce_ok(uint16_t op, uint32_t rt);
+    int quad_reduce_fn_ok_ = -1;
+    bool lane_reduce_ok(uint16_t op, uint32_t rt);
+    int lane_reduce_fn_ok_ = -1;  // per function, see lane_reduce_ok  // per function: -1 unknown, 0 no, 1 yes (see quad_reduce_ok)
     bool call_simd_reduce(const AirInst& inst, const std::string& cname);
     bool call_simd_ballot(const AirInst& inst, const std::string& cname);
     bool call_ctz(const AirInst& inst, const std::string& cname);

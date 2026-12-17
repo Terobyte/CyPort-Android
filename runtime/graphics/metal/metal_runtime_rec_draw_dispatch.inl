@@ -54,16 +54,74 @@ void draw_breadcrumb_locked(CypMTLRenderCommandEncoder* enc, const char* kind, u
     enc->bc_draws->push_back(seq);
 }
 
-// Vertex source statistics (g_stat_draws_vin / g_stat_draws_pulled).
-void count_vertex_source(const CypMTLRenderCommandEncoder* enc, uint64_t verts) {
+// cyport_draw_fence: the GPU marker write of a forensic breadcrumb, without its CPU records. Under enc->rec's lock.
+// g_draw_fence_count: declared in metal_runtime_core_state.inl
+inline uint32_t bisect_hash(const CypMTLFunction* fn) {
+    uint32_t h = 2166136261u;
+    for (const char* p = fn->trace_tag; *p; ++p) h = (h ^ static_cast<uint8_t>(*p)) * 16777619u;
+    return h;
+}
+// True when the current cyport_bisect window skips work of this shader (logs each tag with its hash once).
+inline bool bisect_skip(const CypMTLFunction* fn) {
+    const int w = g_bisect_window.load(std::memory_order_relaxed);
+    if (__builtin_expect(w < 0, 1) || !fn) return false;
+    const uint32_t h = bisect_hash(fn);
+    {
+        static std::mutex s_mtx;
+        static std::unordered_set<uint32_t> s_seen;
+        std::lock_guard<std::mutex> lk(s_mtx);
+        if (s_seen.insert(h).second) CYP_LOGI("CYP_BISECT", "tag %s hash %08x", fn->trace_tag, h);
+    }
+    const uint32_t bit = (h >> (w / 2)) & 1u;
+    if (bit != ((w % 2 == 0) ? 1u : 0u)) return false;
+    g_bisect_skipped.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
+inline bool bisect_skip_render(const CypMTLRenderCommandEncoder* enc) {
+    return enc->active_pso && bisect_skip(enc->active_pso->vertex_fn);
+}
+
+inline void draw_fence_write_locked(CypMTLRenderCommandEncoder* enc) {
+    g_vk->write_buffer_marker()(enc->rec->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_draw_fence_buf.buffer, 0, 1);
+    g_draw_fence_count.fetch_add(1, std::memory_order_relaxed);
+}
+// Call before recording the draw (writes the "before" marker of budget mode); pass the result to draw_fence_locked
+// after it. count: indices / vertices of one instance, draw_fence::kIndirect for indirect draws.
+inline draw_fence::Decision draw_fence_pre_locked(CypMTLRenderCommandEncoder* enc, bool indexed, uint64_t count,
+                                                  uint64_t inst) {
+    if (__builtin_expect(g_draw_fence == 0, 1)) return {};
+    if (g_draw_bc_on || g_draw_fence_buf.buffer == VK_NULL_HANDLE) return {};  // forensic already writes one
+    const draw_fence::Decision d =
+        draw_fence::decide(g_draw_fence, g_draw_fence_min, indexed, count, inst, enc->rec->fence_acc);
+    if (d.before) draw_fence_write_locked(enc);
+    return d;
+}
+inline void draw_fence_locked(CypMTLRenderCommandEncoder* enc, draw_fence::Decision d) {
+    if (d.after) draw_fence_write_locked(enc);
+}
+
+// Vertex source statistics (g_stat_draws_vin / g_stat_draws_pulled). Counted in the encoder and added to the run-wide
+// counters once per pass (add_vertex_source_pass): an atomic add per draw from every recording thread kept their
+// cache line moving between cores. The log line that reads them ("Vertex sources (whole run)") is periodic.
+inline void count_vertex_source(CypMTLRenderCommandEncoder* enc, uint64_t verts) {
     if (!enc->active_pso) return;
     if (enc->active_pso->vertex_input) {
-        g_stat_draws_vin.fetch_add(1, std::memory_order_relaxed);
-        g_stat_verts_vin.fetch_add(verts, std::memory_order_relaxed);
+        ++enc->vsrc_draws_vin;
+        enc->vsrc_verts_vin += verts;
     } else {
-        g_stat_draws_pulled.fetch_add(1, std::memory_order_relaxed);
-        g_stat_verts_pulled.fetch_add(verts, std::memory_order_relaxed);
+        ++enc->vsrc_draws_pulled;
+        enc->vsrc_verts_pulled += verts;
     }
+}
+// Adds the encoder's counts to the run-wide ones and zeroes them (so nothing is added twice). Called when a pass ends
+// (enc_end_encoding; a parallel encoder's root carries its sub-encoders' counts, like prof_draws).
+inline void add_vertex_source_pass(CypMTLRenderCommandEncoder* enc) {
+    if (enc->vsrc_draws_vin) g_stat_draws_vin.fetch_add(enc->vsrc_draws_vin, std::memory_order_relaxed);
+    if (enc->vsrc_verts_vin) g_stat_verts_vin.fetch_add(enc->vsrc_verts_vin, std::memory_order_relaxed);
+    if (enc->vsrc_draws_pulled) g_stat_draws_pulled.fetch_add(enc->vsrc_draws_pulled, std::memory_order_relaxed);
+    if (enc->vsrc_verts_pulled) g_stat_verts_pulled.fetch_add(enc->vsrc_verts_pulled, std::memory_order_relaxed);
+    enc->vsrc_draws_vin = enc->vsrc_draws_pulled = 0;
+    enc->vsrc_verts_vin = enc->vsrc_verts_pulled = 0;
 }
 
 void enc_draw_primitives_impl(
@@ -74,12 +132,16 @@ void enc_draw_primitives_impl(
     uint64_t inst_count,
     uint64_t base_inst) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass) return;
+    if (bisect_skip_render(enc)) return;
+    liveness::on_draw(enc);
+    if (dead_work_skip(enc, vcount, inst_count)) return;
     VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : render_pso_main_pipeline(enc->active_pso);
     if (pipe == VK_NULL_HANDLE) return;
     bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
     if (ready) {
         resolve_draw_push_constants(enc, pc);
+        if (bd_pred_skip(enc, pc, vcount * std::max<uint64_t>(1, inst_count))) return;
     }
     probe_log_draw(enc, "draw");
     {
@@ -90,9 +152,11 @@ void enc_draw_primitives_impl(
         if (!cmd_set_primitive_type(enc->rec, prim, enc->active_pso && !enc->active_pso->rasterization_enabled)) return;
         apply_raster_state_locked(enc);
         bind_vertex_buffers_locked(enc);
+        const draw_fence::Decision fence = draw_fence_pre_locked(enc, false, vcount, inst_count);
         vkCmdDraw(enc->rec->cmd, static_cast<uint32_t>(vcount),
                   static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
                   static_cast<uint32_t>(vstart), static_cast<uint32_t>(base_inst));
+        draw_fence_locked(enc, fence);
         draw_breadcrumb_locked(enc, "draw", vcount, std::max<uint64_t>(1, inst_count), 0, vstart, nullptr, 0, 0);
     }
     ++enc->prof_draws;  // added to g_total_draw_count when the pass ends (enc_end_encoding)
@@ -186,14 +250,28 @@ void enc_draw_indexed_impl(
     uint64_t base_inst) {
     if (!enc || !enc->rec || enc->rec->cmd == VK_NULL_HANDLE || !enc->in_render_pass ||
         !idx_buf || idx_buf->vk_buf.buffer == VK_NULL_HANDLE) return;
+    if (bisect_skip_render(enc)) return;
+    liveness::on_draw(enc);
+    if (dead_work_skip(enc, idx_count, inst_count)) return;
     VkPipeline pipe = enc->bound_pipeline ? enc->bound_pipeline : render_pso_main_pipeline(enc->active_pso);
     if (pipe == VK_NULL_HANDLE) return;
     bool ready = ensure_bindless_infra();
     PushConstantsData pc{};
     if (ready) {
         resolve_draw_push_constants(enc, pc);
+        if (bd_pred_skip(enc, pc, idx_count * std::max<uint64_t>(1, inst_count))) return;
+        if (bounds_cull_skip(enc, pc, idx_count, inst_count, base_inst)) return;
     }
     VkIndexType vk_it = (idx_type == 0) ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    // Index offset past the index buffer: Turnip's max-index window (size - offset) wraps and the index fetch reads
+    // unmapped memory. Skip the draw. Indices running past the end are clamped by the hardware; only counted.
+    if (idx_off >= idx_buf->vk_buf.size) {
+        g_oob_ib.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (idx_off + idx_count * (idx_type == 0 ? 2u : 4u) > idx_buf->vk_buf.size) {
+        g_oob_ib_len.fetch_add(1, std::memory_order_relaxed);
+    }
     probe_log_draw(enc, "drawIndexed");
     {
         RecGuard rg(enc->rec);
@@ -205,6 +283,7 @@ void enc_draw_indexed_impl(
         apply_raster_state_locked(enc);
         bind_index_buffer_locked(enc, idx_buf->vk_buf.buffer, idx_off, vk_it);
         bind_vertex_buffers_locked(enc);
+        const draw_fence::Decision fence = draw_fence_pre_locked(enc, true, idx_count, inst_count);
         if (__builtin_expect(g_split_threshold != 0 && idx_count > g_split_threshold, 0)) {
             draw_indexed_split_locked(enc, prim, no_raster, static_cast<uint32_t>(idx_count),
                                       static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
@@ -214,6 +293,7 @@ void enc_draw_indexed_impl(
                              static_cast<uint32_t>(std::max<uint64_t>(1, inst_count)),
                              0, static_cast<int32_t>(base_vertex), static_cast<uint32_t>(base_inst));
         }
+        draw_fence_locked(enc, fence);
         draw_breadcrumb_locked(enc, "drawIndexed", idx_count, std::max<uint64_t>(1, inst_count), base_vertex, 0, idx_buf,
                                idx_off, vk_it == VK_INDEX_TYPE_UINT16 ? 2u : 4u);
     }
@@ -273,12 +353,21 @@ void enc_end_encoding(CypMTLRenderCommandEncoder* enc, objc::SEL) {
             // encoder's root carries the draws of its sub-encoders (added above when each of them ended).
             g_total_draw_count.fetch_add(enc->prof_draws, std::memory_order_relaxed);
             skin_stats::add_pass(enc);
+            add_vertex_source_pass(enc);
             lrz_stats::add_pass(enc);
         }
         // A frame-probe pass records into the probe's shared readback state (exclusive mode); any other pass only
         // touches its own command buffer and ends in recording mode.
         auto end_pass = [&]() {
             vkCmdEndRenderPass(enc->cmd_buf->cmd);
+            if (g_rp_narrow) {
+                // cyport_rp_narrow_deps: candidate for the next game render pass of this command buffer, if nothing
+                // that writes memory is recorded into this VkCommandBuffer before it begins (the generation).
+                CypMTLCommandBuffer* cbn = enc->cmd_buf;
+                cbn->rpn_cmd = cbn->cmd;
+                cbn->rpn_gen = rpn_gen_now(cbn->cmd);
+                cbn->rpn_prev_writes = cbn->rpn_pass_writes.load(std::memory_order_relaxed);
+            }
             sync_test::full_barrier(enc->cmd_buf->cmd, sync_test::kRpEnd);
             enc->cmd_buf->enc_since_rp = 0;
             enc->cmd_buf->last_rp_att_hash = enc->att_hash;
@@ -390,7 +479,8 @@ VkPipeline cenc_prepare_dispatch_args(CypMTLComputeCommandEncoder* enc, MTLSize 
     }
     if (!ensure_bindless_infra()) return VK_NULL_HANDLE;
     // Read first: the command buffer's sub-encoders on other threads share this line, and the PSO rarely changes.
-    if (enc->cmd_buf->last_traced_pso.load(std::memory_order_relaxed) != enc->active_pso &&
+    if (!trace_cb_full(enc->cmd_buf) &&
+        enc->cmd_buf->last_traced_pso.load(std::memory_order_relaxed) != enc->active_pso &&
         enc->cmd_buf->last_traced_pso.exchange(enc->active_pso, std::memory_order_relaxed) != enc->active_pso) {
         trace_cb(enc->cmd_buf, trace_fn_tag(enc->active_pso->fn));
     }
@@ -441,6 +531,7 @@ VkPipeline cenc_prepare_dispatch_args(CypMTLComputeCommandEncoder* enc, MTLSize 
 
 bool cenc_dispatch_prologue_locked(CypMTLComputeCommandEncoder* enc, VkPipeline pipe, const PushConstantsData& pc,
                                    bool indirect) CYP_REQUIRES_SHARED(g_vk_cmd_mtx) {
+    liveness::on_dispatch(enc);
     // A blit encoder that was never ended may have left an uploaded image in TRANSFER_DST: the dispatch may sample it.
     upload_run_close_locked(enc->cmd_buf);
     VkCommandBuffer cmd = enc->cmd_buf->cmd;
@@ -481,6 +572,10 @@ bool cenc_dispatch_prologue_locked(CypMTLComputeCommandEncoder* enc, VkPipeline 
                       VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                       VK_PIPELINE_STAGE_HOST_BIT;
         mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT;
+        if (barrier_diet_bits() & 4u) {  // cyport_barrier_diet host: submission already makes host writes visible
+            src_stages &= ~VK_PIPELINE_STAGE_HOST_BIT;
+            mb.srcAccessMask &= ~VK_ACCESS_HOST_WRITE_BIT;
+        }
     } else if (enc->cmd_buf->xfer_pending) {
         // Deferred blit copies (xfer_begin_locked) are only ordered before the compute stage by the first dispatch's
         // barrier: a later indirect dispatch may read arguments one of them wrote.
@@ -507,9 +602,17 @@ void cenc_finish_dispatch(VkCommandBuffer cmd) {
     mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
                        VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
                        VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_HOST_READ_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT,
-                         0, 1, &mb, 0, nullptr, 0, nullptr);
+    VkPipelineStageFlags dst = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT;
+    if (barrier_diet_bits() & 2u) {
+        // cyport_barrier_diet finish: on Turnip HOST_READ and INDIRECT_COMMAND_READ each force a cache clean to
+        // memory. Indirect reads are ordered by the render pass's external dependency and the indirect dispatch
+        // prologue; host reads by the fence at submission.
+        mb.dstAccessMask &= ~(VK_ACCESS_HOST_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
+        dst = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_VERTEX_SHADER_BIT |
+              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+              VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    }
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, dst, 0, 1, &mb, 0, nullptr, 0, nullptr);
     count_barrier(kBarComputeFinish);
 }
 
@@ -693,12 +796,14 @@ void split_cmd_buf_after_heavy_compute_locked(CypMTLCommandBuffer* cb) CYP_REQUI
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb->cmd, &bi);
-    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-    vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb,
-                         0, nullptr, 0, nullptr);
-    count_barrier(kBarCbStart);
+    if (!(barrier_diet_bits() & 1u)) {  // cyport_barrier_diet cbstart
+        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+        vkCmdPipelineBarrier(cb->cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+                             &mb, 0, nullptr, 0, nullptr);
+        count_barrier(kBarCbStart);
+    }
 }
 
 // Inspects cs:53f4e96f7f11's scene-light constant buffer (top_ab slot 0 entry 6, +16 = numLights).
@@ -836,9 +941,56 @@ bool dispatch_groups_plausible(CypMTLComputeCommandEncoder* enc, uint64_t gx, ui
     return !impossible;
 }
 
+// off960x (probe_skip): a dispatch whose grid covers exactly 960x540 while the 960x540 view is being skipped.
+bool probe_skip_dispatch(CypMTLComputeCommandEncoder* enc, uint64_t cover_w, uint64_t cover_h, const MTLSize& tg) {
+    if (probe_skip::mode() != 5 || !enc || !enc->active_pso) return false;
+    const uint64_t tw = std::max<uint64_t>(1, tg.width), th = std::max<uint64_t>(1, tg.height);
+    if (cover_w < 960 || cover_w >= 960 + tw || cover_h < 540 || cover_h >= 540 + th) return false;
+    if (!probe_skip::v960_recent()) return false;
+    const uint64_t n = probe_skip::g_x_disp.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 48 || (n & 0xFFFu) == 0) {
+        CYP_LOGI(kTag, "probe_skip(off960x): dispatch #%llu skipped: %s cover %llux%llu tg=%llux%llu",
+                 static_cast<unsigned long long>(n), trace_fn_tag(enc->active_pso->fn).c_str(),
+                 static_cast<unsigned long long>(cover_w), static_cast<unsigned long long>(cover_h),
+                 static_cast<unsigned long long>(tw), static_cast<unsigned long long>(th));
+    }
+    return true;
+}
+
+// bandwidth #3 (cyport_ao_tile, CYP_AO_TILE=1): cs:600416aa9a98 runs 16x16 groups with 10 gathers in a loop and no
+// threadgroup memory / barriers / group ids; 8x8 groups (twice the groups per axis) cover the same invocations with a
+// square per-wave footprint for better texture-cache reuse.
+bool ao_tile_retile(CypMTLComputeCommandEncoder* enc, MTLSize& groups, MTLSize& tg) {
+    static const bool on = [] { const char* e = std::getenv("CYP_AO_TILE"); return e && e[0] == '1'; }();
+    if (!on || tg.width != 16 || tg.height != 16 || tg.depth != 1 || !enc || !enc->active_pso) return false;
+    static thread_local const CypMTLFunction* last_fn = nullptr;
+    static thread_local bool last_hit = false;
+    const CypMTLFunction* fn = enc->active_pso->fn;
+    if (fn != last_fn) {
+        last_fn = fn;
+        last_hit = trace_fn_tag(fn) == "cs:600416aa9a98";
+    }
+    if (!last_hit) return false;
+    groups.width *= 2;
+    groups.height *= 2;
+    tg.width = 8;
+    tg.height = 8;
+    static std::atomic<uint32_t> n{0};
+    if (n.fetch_add(1, std::memory_order_relaxed) < 4) {
+        CYP_LOGI(kTag, "ao_tile: cs:600416aa9a98 retiled to %llux%llu groups of 8x8",
+                 static_cast<unsigned long long>(groups.width), static_cast<unsigned long long>(groups.height));
+    }
+    return true;
+}
+
 // dispatchThreadgroups:threadsPerThreadgroup:
 void cenc_dispatch(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, MTLSize tg) {
+    if (enc && enc->active_pso && bisect_skip(enc->active_pso->fn)) return;
     if (!dispatch_groups_plausible(enc, groups.width, groups.height, groups.depth, tg)) return;
+    if (probe_skip_dispatch(enc, groups.width * tg.width, groups.height * tg.height, tg)) return;
+    const uint64_t heavy_groups = std::max<uint64_t>(1, groups.width) * std::max<uint64_t>(1, groups.height) *
+                                  std::max<uint64_t>(1, groups.depth);  // before ao_tile: keep the heavy heuristic
+    ao_tile_retile(enc, groups, tg);
     uint32_t gx = static_cast<uint32_t>(std::max<uint64_t>(1, groups.width));
     uint32_t gy = static_cast<uint32_t>(std::max<uint64_t>(1, groups.height));
     uint32_t gz = static_cast<uint32_t>(std::max<uint64_t>(1, groups.depth));
@@ -863,7 +1015,7 @@ void cenc_dispatch(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
                                           std::to_string(gy) + "x" + std::to_string(gz) + " tg=" + std::to_string(tg.width) + "x" +
                                           std::to_string(tg.height) + "x" + std::to_string(tg.depth));
     }
-    if (static_cast<uint64_t>(gx) * gy * gz >= kHeavyDispatchGroups) {
+    if (heavy_groups >= kHeavyDispatchGroups) {
         ++enc->cmd_buf->heavy_dispatches;  // read by split_heavy_compute_update when the command buffer completes
         if (g_split_heavy_compute.load(std::memory_order_relaxed)) {
             split_cmd_buf_after_heavy_compute_locked(enc->cmd_buf);
@@ -882,7 +1034,9 @@ void cenc_dispatch(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize groups, 
 
 // dispatchThreads:threadsPerThreadgroup: (non-uniform grid; the shader clips threads >= grid).
 void cenc_dispatch_threads(CypMTLComputeCommandEncoder* enc, objc::SEL, MTLSize threads, MTLSize tg) {
+    if (enc && enc->active_pso && bisect_skip(enc->active_pso->fn)) return;
     if (threads.width == 0 || threads.height == 0 || threads.depth == 0) return;
+    if (probe_skip_dispatch(enc, threads.width, threads.height, tg)) return;
     {
         const auto groups_of = [](uint64_t n, uint64_t t) { return (n + std::max<uint64_t>(1, t) - 1) / std::max<uint64_t>(1, t); };
         if (!dispatch_groups_plausible(enc, groups_of(threads.width, tg.width), groups_of(threads.height, tg.height),

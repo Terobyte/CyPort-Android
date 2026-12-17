@@ -38,6 +38,10 @@ void note_wait(int64_t ns);
 // 0 = none (the target is then the measured present period).
 void on_present(int64_t now_ns, uint64_t gpu_busy_total_ns, int64_t paced_period_ns = 0);
 
+// The busiest hinted thread's CPU time over the last frame on_present measured: false when the last present took no
+// sample (ADPF off, after a gap); `gen` changes with every sample. For the "Long frames" log line.
+bool last_cpu_sample(int64_t* max_ns, int32_t* tid, uint64_t* gen);
+
 // AThermal_getThermalHeadroom(10 s forecast), NaN when unavailable. At most once a second (the API's own limit).
 float thermal_headroom();
 

@@ -40,6 +40,12 @@ void SpirvBuilder::add_extension(const char* ext) {
     }
 }
 
+void SpirvBuilder::add_source_extension(const std::string& text) {
+    std::vector<uint32_t> w;
+    push_str(w, text.c_str());
+    push_word(debug_, 4 /* OpSourceExtension */, w);
+}
+
 uint32_t SpirvBuilder::import_ext_inst(const char* name) {
     uint32_t id = alloc_id();
     std::vector<uint32_t> w{id};
@@ -430,6 +436,7 @@ std::vector<uint32_t> SpirvBuilder::finalize() const {
     push_word(out, 14 /* OpMemoryModel */, {addr_model_, mem_model_});
     out.insert(out.end(), entry_points_.begin(), entry_points_.end());
     out.insert(out.end(), exec_modes_.begin(), exec_modes_.end());
+    out.insert(out.end(), debug_.begin(), debug_.end());
     out.insert(out.end(), annotations_.begin(), annotations_.end());
     out.insert(out.end(), types_consts_.begin(), types_consts_.end());
     out.insert(out.end(), functions_.begin(), functions_.end());

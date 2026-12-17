@@ -52,6 +52,9 @@ constexpr const char* kVkCallNames[kVcCount] = {
 // its own block (single writer: plain load + store); the log line sums the blocks.
 struct VkCallCounters {
     std::array<std::atomic<uint64_t>, kVcCount> n{}, ns{}, redundant{}, max_ns{};
+    // vkCmdPushConstants only: calls whose redundancy was checked (thunk_push_constants checks a sample);
+    // redundant[kVc_vkCmdPushConstants] counts the redundant ones among these, n[] stays every call.
+    std::atomic<uint64_t> pc_sampled{0};
 };
 std::mutex g_vk_counters_mtx;
 std::vector<VkCallCounters*> g_vk_counters;  // one per thread that ever recorded; never freed
@@ -112,6 +115,7 @@ struct VkRecState {
     VkDeviceSize ib_off = 0;
     VkIndexType ib_type = VK_INDEX_TYPE_MAX_ENUM;
     uint64_t pc_hash = 0;
+    bool pc_hash_fresh = false;  // pc_hash is the previous vkCmdPushConstants of this command buffer (sampled)
 };
 VkRecState& rec_state(VkCommandBuffer cmd) {
     thread_local VkRecState s;
@@ -193,13 +197,30 @@ void VKAPI_PTR thunk_bind_ib(VkCommandBuffer cmd, VkBuffer b, VkDeviceSize off, 
 }
 void VKAPI_PTR thunk_push_constants(VkCommandBuffer cmd, VkPipelineLayout layout, VkShaderStageFlags st, uint32_t off,
                                     uint32_t size, const void* data) {
+    // Every call is counted; the redundancy check is sampled (hashing the 256-byte block on every draw cost more than
+    // the figure is worth). A call is picked with probability 1/16 (per-thread LCG: a fixed stride could follow a
+    // repeating draw sequence): its hash is kept and the thread's next call is the one checked against it. A checked
+    // call that is the first on its command buffer has nothing to equal, as before. log_vk_call_window scales the
+    // redundant share of the checked calls to all calls.
+    thread_local uint32_t t_rng = 0;
+    thread_local bool t_check = false;  // the previous call of this thread was picked
     VkRecState& s = rec_state(cmd);
-    uint64_t h = fnv_bytes(1469598103934665603ULL, &layout, sizeof(layout));
-    h = fnv_bytes(h, &st, sizeof(st));
-    h = fnv_bytes(h, &off, sizeof(off));
-    h = fnv_bytes(h, data, size);
-    count_call(kVc_vkCmdPushConstants, s.pc_hash == h);
-    s.pc_hash = h;
+    VkCallCounters& c = vk_counters();
+    bump(c.n[kVc_vkCmdPushConstants]);
+    t_rng = t_rng * 1664525u + 1013904223u;
+    const bool pick = (t_rng >> 28) == 0;
+    const bool compare = t_check && s.pc_hash_fresh;
+    if (compare || pick) {
+        uint64_t h = fnv_bytes(1469598103934665603ULL, &layout, sizeof(layout));
+        h = fnv_bytes(h, &st, sizeof(st));
+        h = fnv_bytes(h, &off, sizeof(off));
+        h = fnv_bytes(h, data, size);
+        if (compare && s.pc_hash == h) bump(c.redundant[kVc_vkCmdPushConstants]);
+        s.pc_hash = h;
+    }
+    if (t_check) bump(c.pc_sampled);
+    s.pc_hash_fresh = pick;
+    t_check = pick;
     g_orig_push_constants(cmd, layout, st, off, size, data);
 }
 
@@ -250,6 +271,18 @@ void log_vk_call_window(double secs, uint64_t frames) {
         s_prev_n[i] = n;
         s_prev_ns[i] = ns;
         s_prev_red[i] = red;
+        if (i == kVc_vkCmdPushConstants) {
+            // Redundancy is checked on a sample of these calls (thunk_push_constants): the redundant share of the
+            // checked ones, applied to all calls of the window.
+            static uint64_t s_prev_sampled = 0;
+            uint64_t sampled = 0;
+            for (VkCallCounters* c : blocks) sampled += c->pc_sampled.load(std::memory_order_relaxed);
+            const uint64_t ds = sampled - s_prev_sampled;
+            s_prev_sampled = sampled;
+            r.red = ds ? static_cast<uint64_t>(static_cast<double>(r.n) * static_cast<double>(std::min(r.red, ds)) /
+                                               static_cast<double>(ds) + 0.5)
+                       : 0;
+        }
         total += r.n;
         if (r.n) rows.push_back(r);
     }
@@ -483,6 +516,21 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
                  sync_test::g_serial.load(std::memory_order_relaxed) ? ", recording serialized" : "");
         s_full = full;
     }
+    if (g_rp_narrow) {
+        static uint64_t s_n = 0, s_kc = 0, s_kw = 0;
+        const uint64_t n = g_rpn_narrowed.load(std::memory_order_relaxed);
+        const uint64_t kc = g_rpn_kept_cmds.load(std::memory_order_relaxed);
+        const uint64_t kw = g_rpn_kept_writes.load(std::memory_order_relaxed);
+        CYP_LOGI(kTag, "RP narrow deps %.1fs (cyport_rp_narrow_deps): %llu pass boundaries narrowed (%.1f/frame), kept "
+                 "full: %llu with memory-writing commands in between, %llu after a pass that may write memory | run "
+                 "total: %llu narrowed, %llu + %llu kept", secs, static_cast<unsigned long long>(n - s_n),
+                 static_cast<double>(n - s_n) / f, static_cast<unsigned long long>(kc - s_kc),
+                 static_cast<unsigned long long>(kw - s_kw), static_cast<unsigned long long>(n),
+                 static_cast<unsigned long long>(kc), static_cast<unsigned long long>(kw));
+        s_n = n;
+        s_kc = kc;
+        s_kw = kw;
+    }
     {
         static uint64_t s_clamp = 0;
         const uint64_t clamp = hot_sum(kHotDepthClampStates);
@@ -542,6 +590,12 @@ void log_cpu_threads_window(double secs, uint64_t frames) {
              static_cast<double>(vbc - s_vbc) / f, static_cast<double>(vbb - s_vbb) / f);
     s_vbc = vbc;
     s_vbb = vbb;
+    CYP_LOGI(kTag, "Fetch bounds (run totals): vertex offsets past buffer %llu (bound zeros), index offsets past buffer "
+             "%llu (draw skipped), indices running past buffer %llu, draw fence markers %llu",
+             static_cast<unsigned long long>(g_oob_vb.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_oob_ib.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_oob_ib_len.load(std::memory_order_relaxed)),
+             static_cast<unsigned long long>(g_draw_fence_count.load(std::memory_order_relaxed)));
     // UBO cbuffers (set kUboSet as push descriptors): pushes made, bindings they carried, and pushes a render encoder
     // skipped because set kUboSet already held the same buffers in that command buffer.
     {

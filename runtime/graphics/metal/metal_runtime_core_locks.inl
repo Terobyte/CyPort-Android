@@ -332,12 +332,15 @@ public:
         }
         ++t_depth_;
         ts->add(ts->acq[kModeShared], 1);
-        if (t_depth_ == 1) t_shared_since_ = g_perf_diag ? mono_now_ns() : 0;
+        // Hold time (performance diagnostics): one outermost hold in kHoldSample is timed, picked pseudo-randomly
+        // (a fixed stride would always pick the same lock of a draw's repeating sequence), and counted kHoldSample
+        // times in unlock_shared. Two clock reads on each of ~4900 recording locks a frame cost more than they told.
+        if (t_depth_ == 1) t_shared_since_ = g_perf_diag && hold_sampled() ? mono_now_ns() : 0;
     }
     void unlock_shared() CYP_RELEASE_SHARED() {
         ThreadStatSlot* ts = thread_stat();
         if (t_depth_ == 1 && t_shared_since_ != 0) {
-            ts->add(ts->hold_ns[kModeShared], static_cast<uint64_t>(mono_now_ns() - t_shared_since_));
+            ts->add(ts->hold_ns[kModeShared], static_cast<uint64_t>(mono_now_ns() - t_shared_since_) * kHoldSample);
         }
         --t_depth_;
         if (legacy_rw_) {
@@ -348,6 +351,12 @@ public:
     }
 
 private:
+    // Shared-mode hold time is sampled: true for one call in kHoldSample on average (per-thread LCG, top four bits).
+    static constexpr uint64_t kHoldSample = 16;
+    static bool hold_sampled() {
+        t_hold_rng_ = t_hold_rng_ * 1664525u + 1013904223u;
+        return (t_hold_rng_ >> 28) == 0;
+    }
     static void note_wait(ThreadStatSlot* ts, LockMode m, uint64_t w) {
         ts->add(ts->contended[m], 1);
         ts->add(ts->wait_ns[m], w);
@@ -437,6 +446,7 @@ private:
     std::atomic<uint32_t> writer_sleeps_{0};
     int64_t locked_ns_ = 0;  // exclusive holder only; 0 = hold time not measured for this acquisition
     static inline thread_local int64_t t_shared_since_ = 0;
+    static inline thread_local uint32_t t_hold_rng_ = 0;  // hold_sampled
     static inline thread_local int t_depth_ = 0;  // shared holds of this thread (nested RecGuard-free paths)
     static inline thread_local bool t_exclusive_ = false;  // this thread holds the exclusive mode (reader mode)
     static inline std::atomic<bool> s_shared_in_exclusive_logged_{false};

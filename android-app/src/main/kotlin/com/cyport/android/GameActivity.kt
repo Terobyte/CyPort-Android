@@ -447,6 +447,13 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         // extra copy.
         gameWidth = intent.getIntExtra(EXTRA_RENDER_WIDTH, 1920).coerceIn(160, 7680)
         gameHeight = intent.getIntExtra(EXTRA_RENDER_HEIGHT, 1080).coerceIn(90, 4320)
+        // /sdcard/cyport-android/cyport_render_height wins over the launcher's choice (16:9 width; widescreen below).
+        if (!psoWarmupOnly) SdcardOverrides.renderHeight()?.let { h ->
+            gameHeight = h.coerceIn(90, 4320)
+            gameWidth = (RESOLUTIONS.firstOrNull { it.third == gameHeight }?.second ?: wideWidth(gameHeight, 16.0 / 9.0))
+                .coerceIn(160, 7680)
+            SdcardOverrides.log("Override cyport_render_height=$h: rendering at ${gameWidth}x$gameHeight")
+        }
         // Widescreen: the game gets a screen with the phone's own aspect ratio (about 20:9) instead of 16:9, so its
         // picture fills the whole width. It is a real wider view (the game supports ultrawide), not a stretch; the
         // height stays what the launcher chose, the width grows.
@@ -753,6 +760,8 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     override fun onDestroy() {
+        overridePoller?.stop()
+        overridePoller = null
         (getSystemService(Context.INPUT_SERVICE) as InputManager).unregisterInputDeviceListener(inputListener)
         super.onDestroy()
     }
@@ -765,6 +774,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
             CyPortJni.nativeSurfaceAvailable(holder.surface)
             perfHandler.removeCallbacks(perfUpdater)
             perfHandler.postDelayed(perfUpdater, 250L)
+            startOverridePoller()
             return
         }
         launched = true
@@ -797,6 +807,15 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         CyPortJni.nativeSetGameFg(live.gameFgEngine)
         CyPortJni.nativeSetMtlfxUpscaler(live.mtlfxUpscaler)
         CyPortJni.nativeSetAdpf(if (psoWarmupOnly) LiveSettings.ADPF_OFF else live.adpf)
+        // /sdcard overrides present at start win over the launcher's values (frame generation goes in through
+        // nativeRunGame below); later changes come from the poller.
+        var fgStart = SdcardOverrides.FrameGen(live.frameGen, live.fgFlow, live.fgPerformance)
+        if (!psoWarmupOnly) {
+            SdcardOverrides.fgSeen = SdcardOverrides.read(SdcardOverrides.FG_FILE)
+            SdcardOverrides.adpfSeen = SdcardOverrides.read(SdcardOverrides.ADPF_FILE)
+            SdcardOverrides.fgSeen?.let { fgStart = frameGenOverride(it) ?: fgStart }
+            SdcardOverrides.adpfSeen?.let { applyAdpfOverride(it) }
+        }
         // Before the game reads hw.memsize: how much memory it is told the machine has (its pools scale with it).
         CyPortJni.nativeSetReportedMemoryMb(intent.getIntExtra(EXTRA_GAME_RAM_MB, 0))
         // Core restriction before the game's threads exist: they inherit it from this thread. The CPU count the game is
@@ -807,6 +826,7 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
         perfHandler.postDelayed(perfUpdater, 250L)
         // Keeps the game process from being reclaimed first when another app comes to the front.
         if (!psoWarmupOnly) GameKeepAliveService.start(this)
+        startOverridePoller()
 
         Thread({
             val code = CyPortJni.nativeRunGame(
@@ -829,9 +849,9 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
                 tuAutotune,
                 ir3Debug,
                 lsfgDll,
-                live.frameGen,
-                live.fgFlow,
-                live.fgPerformance,
+                fgStart.multiplier,
+                fgStart.flow!!,
+                fgStart.performance!!,
                 displayHz,
                 abFlags,
                 gpuBreadcrumbs,
@@ -899,6 +919,53 @@ class GameActivity : Activity(), SurfaceHolder.Callback {
     }
 
     private var lastBackMs = 0L
+
+    private var overridePoller: SdcardOverrides.Poller? = null
+
+    /** cyport_fg.txt / cyport_adpf.txt polled while the game runs (its own thread, 1 Hz); stopped in onDestroy. */
+    private fun startOverridePoller() {
+        if (psoWarmupOnly || overridePoller != null) return
+        overridePoller = SdcardOverrides.Poller(perfHandler, onFg = fg@{ text ->
+            if (gameReturned) return@fg
+            val fg = text?.let { frameGenOverride(it) ?: return@fg }
+                ?: SdcardOverrides.FrameGen(live.frameGen, live.fgFlow, live.fgPerformance).also {
+                    SdcardOverrides.log("Override cyport_fg.txt removed: frame generation back to the launcher's settings")
+                }
+            CyPortJni.nativeSetFrameGen(fg.multiplier, fg.flow!!, fg.performance!!)
+        }, onAdpf = adpf@{ text ->
+            if (gameReturned) return@adpf
+            if (text != null) {
+                applyAdpfOverride(text)
+            } else {
+                SdcardOverrides.log("Override cyport_adpf.txt removed: ADPF back to the launcher's setting (${live.adpf})")
+                CyPortJni.nativeSetAdpf(live.adpf)
+            }
+        }).also { it.start() }
+    }
+
+    /** cyport_fg.txt content -> frame generation (flow / mode left out = the launcher's); null = not understood. */
+    private fun frameGenOverride(text: String): SdcardOverrides.FrameGen? {
+        val o = SdcardOverrides.parseFrameGen(text)
+        if (o == null) {
+            SdcardOverrides.log("Override cyport_fg.txt ignored: '$text' (expected off | x2 | x3 [flow=25|50|75|100] [perf=0|1])")
+            return null
+        }
+        val fg = SdcardOverrides.FrameGen(o.multiplier, o.flow ?: live.fgFlow, o.performance ?: live.fgPerformance)
+        SdcardOverrides.log("Override cyport_fg.txt '$text': frame generation " +
+            "${if (fg.multiplier == 0) "off" else "x${fg.multiplier}"}, flow ${fg.flow}%, " +
+            if (fg.performance == true) "performance" else "quality")
+        return fg
+    }
+
+    private fun applyAdpfOverride(text: String) {
+        val mode = SdcardOverrides.parseAdpf(text)
+        if (mode == null) {
+            SdcardOverrides.log("Override cyport_adpf.txt ignored: '$text' (expected 0 | 1 | 2)")
+            return
+        }
+        SdcardOverrides.log("Override cyport_adpf.txt: ADPF $mode (0 off, 1 on, 2 eco)")
+        CyPortJni.nativeSetAdpf(mode)
+    }
 
     @Volatile
     private var gameReturned = false

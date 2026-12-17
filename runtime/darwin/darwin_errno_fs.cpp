@@ -83,6 +83,16 @@ void convert_stat(const struct stat& st, DarwinStat* out) {
 // user.ini (see remap_darwin_path).
 constexpr char kPlatformConfigDir[] = "/engine/config/platform/mac";
 constexpr char kPlatformUserIni[] = "/engine/config/platform/mac/user.ini";
+// A user.ini on /sdcard wins over the launcher's <data>/config_overrides/user.ini (the app's private files cannot
+// be edited over adb). "" = neither exists.
+std::string engine_user_ini_override(const std::string& user_dir, struct stat* st) {
+    static const char kSdcardUserIni[] = "/sdcard/cyport-android/user.ini";
+    if (::stat(kSdcardUserIni, st) == 0 && S_ISREG(st->st_mode)) return kSdcardUserIni;
+    if (user_dir.empty()) return {};
+    std::string ov = user_dir + "/config_overrides/user.ini";
+    if (::stat(ov.c_str(), st) == 0 && S_ISREG(st->st_mode)) return ov;
+    return {};
+}
 
 struct DarwinDirWrapper {
     DIR* host_dir = nullptr;

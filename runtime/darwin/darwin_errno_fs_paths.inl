@@ -239,11 +239,11 @@ std::string remap_darwin_path(const char* path) {
         const size_t n = std::strlen(suffix);
         return p.size() > n && ascii_ieq(p.c_str() + p.size() - n, suffix);
     };
-    if (!user_dir.empty() && (ends_with_ci("/r6/config/user.ini") || ends_with_ci(kPlatformUserIni))) {
-        const std::string ov = user_dir + "/config_overrides/user.ini";
+    if (ends_with_ci("/r6/config/user.ini") || ends_with_ci(kPlatformUserIni)) {
         struct stat st {};
-        if (::stat(ov.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
-            CYP_LOGI(kTag, "Engine config override served for '%s'", p.c_str());
+        const std::string ov = engine_user_ini_override(user_dir, &st);
+        if (!ov.empty()) {
+            CYP_LOGI(kTag, "Engine config override served for '%s' from '%s'", p.c_str(), ov.c_str());
             static std::atomic<bool> s_logged{false};
             if (!s_logged.exchange(true)) {
                 CYP_LOGI(kTag, "Engine config override: '%s' served from '%s' (%lld bytes)", p.c_str(), ov.c_str(),

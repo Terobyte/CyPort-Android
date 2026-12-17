@@ -9,6 +9,8 @@ struct BufRange {
     vk::VkAllocatedBuffer* vkb = nullptr;
 };
 std::map<uint64_t, BufRange> g_buf_ranges;  // base -> range
+// Bumped by every change of g_buf_ranges: read_gpu_qword_fast's per-thread range cache is valid while it is unchanged.
+std::atomic<uint64_t> g_buf_ranges_gen{1};
 // Ring of the most recently destroyed buffers (guarded by g_buf_range_mtx), for use-after-free diagnosis.
 struct FreedRange {
     uint64_t base = 0, size = 0;
@@ -21,20 +23,109 @@ size_t g_freed_ranges_next = 0;
 void register_buffer_range(uint64_t base, uint64_t size, std::string label, const void* mapped = nullptr,
                            vk::VkAllocatedBuffer* vkb = nullptr) {
     if (!base || !size) return;
-    // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= 1 TiB as wild (reads go to the null
-    // buffer).
-    constexpr uint64_t kMaxGuardedBda = 1ULL << 40;
+    // The translator's pointer guard (air_lower_memory.cpp) treats addresses >= wild_addr_limit_hi() << 32 as wild
+    // (reads go to the null buffer).
+    const uint64_t kMaxGuardedBda = static_cast<uint64_t>(wild_addr_limit_hi()) << 32;
     if (base + size > kMaxGuardedBda) {
         static std::atomic<uint32_t> s_warn{0};
         if (s_warn.fetch_add(1, std::memory_order_relaxed) < 5) {
             CYP_LOGE("CYP_MTL", "Buffer '%s' at 0x%llx (+%llu) is above the shader pointer guard limit 0x%llx: "
-                     "shaders will read zeros from it (raise kWildAddrLimit in air_lower.hpp)",
+                     "shaders will read zeros from it (raise the limit: set_wild_addr_limit_hi)",
                      label.c_str(), static_cast<unsigned long long>(base), static_cast<unsigned long long>(size),
                      static_cast<unsigned long long>(kMaxGuardedBda));
         }
     }
     std::lock_guard lock(g_buf_range_mtx);
     g_buf_ranges[base] = {size, std::move(label), mapped, vkb};
+    g_buf_ranges_gen.fetch_add(1, std::memory_order_release);
+}
+// Marker cyport_dump_ranges: every 1800th frame write the live buffer ranges (base size label) to
+// game/logs/ranges_<frame>.txt, so kgsl page fault addresses in dmesg can be matched to buffers on the Mac.
+// cyport_bisect (diagnostic): while the marker exists, 16 windows of 15 s; window w skips every draw / dispatch whose
+// shader tag hash has bit w/2 equal to (w even ? 1 : 0). -1 = off. Faults per window (dmesg) name the shader bits.
+std::atomic<int> g_bisect_window{-1};
+std::atomic<uint64_t> g_draw_fence_count{0};
+std::atomic<uint64_t> g_bisect_skipped{0};
+// cyport_bisect: the marker starts the windows (create it when the fight starts); 16 windows of 15 s, then off.
+void bisect_tick(uint64_t fnum) {
+    static int64_t s_t0 = -1;
+    static bool s_done = false;
+    if (s_done || (fnum % 30) != 0) return;
+    timespec mono{}, boot{};
+    clock_gettime(CLOCK_MONOTONIC, &mono);
+    clock_gettime(CLOCK_BOOTTIME, &boot);
+    const int64_t now = static_cast<int64_t>(mono.tv_sec);
+    if (s_t0 < 0) {
+        struct stat st{};
+        if (stat("/sdcard/cyport-android/cyport_bisect", &st) != 0) return;
+        s_t0 = now;
+    }
+    const int w = static_cast<int>((now - s_t0) / 15);
+    const int nw = w < 16 ? w : -1;
+    if (nw != g_bisect_window.load(std::memory_order_relaxed)) {
+        g_bisect_window.store(nw, std::memory_order_relaxed);
+        CYP_LOGI("CYP_BISECT", "window %d (bit %d skip=%d) mono %ld.%03ld boot %ld.%03ld frame %llu skipped so far %llu",
+                 nw, nw < 0 ? -1 : nw / 2, nw < 0 ? -1 : (nw % 2 == 0 ? 1 : 0), static_cast<long>(mono.tv_sec),
+                 mono.tv_nsec / 1000000, static_cast<long>(boot.tv_sec), boot.tv_nsec / 1000000,
+                 static_cast<unsigned long long>(fnum),
+                 static_cast<unsigned long long>(g_bisect_skipped.load(std::memory_order_relaxed)));
+        if (nw < 0) s_done = true;
+    }
+}
+
+void maybe_dump_buffer_ranges(uint64_t frame) {
+    if (frame == 0 || (frame % 1800) != 0) return;
+    struct stat st{};
+    if (::stat("/sdcard/cyport-android/cyport_dump_ranges", &st) != 0) return;
+    std::vector<std::pair<uint64_t, BufRange>> copy;
+    {
+        std::lock_guard lock(g_buf_range_mtx);
+        copy.reserve(g_buf_ranges.size());
+        for (const auto& [b, r] : g_buf_ranges) copy.emplace_back(b, BufRange{r.size, r.label, nullptr, nullptr});
+    }
+    char path[128];
+    std::snprintf(path, sizeof(path), "/sdcard/cyport-android/game/logs/ranges_%llu.txt",
+                  static_cast<unsigned long long>(frame));
+    FILE* f = std::fopen(path, "w");
+    if (!f) return;
+    for (const auto& [b, r] : copy) {
+        std::fprintf(f, "%llx %llx %s\n", static_cast<unsigned long long>(b), static_cast<unsigned long long>(r.size),
+                     r.label.c_str());
+    }
+    std::fclose(f);
+    CYP_LOGI("CYP_MTL", "Buffer ranges: %zu written to %s", copy.size(), path);
+    // Experiment B: scan every host-mapped buffer for 8-byte-aligned qwords whose high word is 0x51 (the kgsl page
+    // fault addresses). A hit means the CPU wrote the wild address into a buffer; no hits means the GPU builds it.
+    std::snprintf(path, sizeof(path), "/sdcard/cyport-android/game/logs/ptrscan_%llu.txt",
+                  static_cast<unsigned long long>(frame));
+    FILE* g = std::fopen(path, "w");
+    if (!g) return;
+    size_t hits = 0, scanned_bufs = 0;
+    uint64_t scanned_bytes = 0;
+    {
+        std::lock_guard lock(g_buf_range_mtx);
+        for (const auto& [b, r] : g_buf_ranges) {
+            if (!r.mapped || r.size < 8) continue;
+            ++scanned_bufs;
+            scanned_bytes += r.size;
+            const auto* q = static_cast<const uint64_t*>(r.mapped);
+            const size_t n = static_cast<size_t>(r.size / 8);
+            for (size_t i = 0; i < n && hits < 400; ++i) {
+                if ((q[i] >> 32) != 0x51) continue;
+                ++hits;
+                std::fprintf(g, "%s base=%llx off=%llx val=%016llx nb:", r.label.c_str(),
+                             static_cast<unsigned long long>(b), static_cast<unsigned long long>(i * 8),
+                             static_cast<unsigned long long>(q[i]));
+                for (size_t j = (i >= 2 ? i - 2 : 0); j < std::min(n, i + 3); ++j)
+                    if (j != i) std::fprintf(g, " %016llx", static_cast<unsigned long long>(q[j]));
+                std::fprintf(g, "\n");
+            }
+        }
+    }
+    std::fprintf(g, "# scanned %zu mapped buffers, %llu bytes, %zu hits\n", scanned_bufs,
+                 static_cast<unsigned long long>(scanned_bytes), hits);
+    std::fclose(g);
+    CYP_LOGI("CYP_MTL", "Pointer scan 0x51: %zu hits in %zu buffers -> %s", hits, scanned_bufs, path);
 }
 // "args=(x,y,z) in <buffer>": the threadgroup counts at a dispatchIndirect argument address, read through the
 // buffer's host mapping (what the GPU reads, once the writing work has finished).
@@ -64,6 +155,32 @@ bool read_gpu_qword(uint64_t addr, uint64_t& out, std::string* label = nullptr) 
     if (addr + 8 > it->first + it->second.size || !it->second.mapped) return false;
     std::memcpy(&out, static_cast<const uint8_t*>(it->second.mapped) + (addr - it->first), 8);
     if (label) *label = it->second.label;
+    return true;
+}
+// read_gpu_qword for the per-draw pointer resolution (CYP_RESOLVE_PTRS): the last mapped ranges this thread hit are
+// reused without the lock while no buffer was registered or destroyed since (g_buf_ranges_gen).
+bool read_gpu_qword_fast(uint64_t addr, uint64_t& out) {
+    struct Hit {
+        uint64_t base = 0, end = 0, gen = 0;
+        const uint8_t* mapped = nullptr;
+    };
+    thread_local Hit hits[4];
+    thread_local uint32_t next = 0;
+    const uint64_t gen = g_buf_ranges_gen.load(std::memory_order_acquire);
+    for (const Hit& h : hits) {
+        if (h.gen == gen && addr >= h.base && addr + 8 <= h.end) {
+            std::memcpy(&out, h.mapped + (addr - h.base), 8);
+            return true;
+        }
+    }
+    std::lock_guard lock(g_buf_range_mtx);
+    auto it = g_buf_ranges.upper_bound(addr);
+    if (it == g_buf_ranges.begin()) return false;
+    --it;
+    if (addr + 8 > it->first + it->second.size || !it->second.mapped) return false;
+    const auto* m = static_cast<const uint8_t*>(it->second.mapped);
+    std::memcpy(&out, m + (addr - it->first), 8);
+    hits[next++ & 3u] = {it->first, it->first + it->second.size, g_buf_ranges_gen.load(std::memory_order_relaxed), m};
     return true;
 }
 std::string describe_gpu_address(uint64_t addr) {

@@ -225,6 +225,7 @@ struct Item {
     int64_t due_ns = 0;  // mono_now_ns() time; for game_fg the commit time
     bool game_fg = false;   // a present of the game's own frame generation (game_fg_pacing)
     bool plain = false;     // an ordinary present: as soon as the GPU finished it, without a semaphore
+    bool lsfg = false;      // P41 (cyport_lsfg_pace): an LSFG present, at due_ns and once the GPU finished it, no semaphore
     bool fg_gen = false;    // game_fg: the generated frame of the pair (the game presents it before the real one)
     int64_t step_ns = 0;    // game_fg: half the game's time step of the frame at commit
     uint64_t frame = 0;     // game_fg: the game frame (game_fg::current_frame) whose pair this present belongs to
@@ -264,6 +265,11 @@ void thread_main() {
             const int64_t at = mono_now_ns();
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
             plain_present_stats::note(it.due_ns, gpu_done - it.due_ns, !gpu_ok, at, mono_now_ns() - at);
+        } else if (it.lsfg) {
+            // Like `plain`: a present that waits for its frame through a semaphore makes Turnip export a sync fd with
+            // the queue lock held (2 x 9.7 ms a game frame in log 222818); wait here instead and present without one.
+            const bool gpu_ok = game_fg_pacing::wait_gpu(it.submit_seq, game_fg_pacing::kGpuWaitMaxNs);
+            present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq, /*gpu_done=*/gpu_ok);
         } else if (!it.game_fg) {
             present_image_now(it.image_index, it.swap_gen, it.wait_sem, it.submit_seq);
         } else {
@@ -415,8 +421,16 @@ void present_after_commit(const PendingPresent& pp) {
         }
     } else {
         present_gate::release(pp.gate);  // our own frame generation (LSFG) presents on its own schedule
-        fg_pacer::flush();
-        in_flight::push(pp.submit_seq, 1);
+        // P41, marker cyport_lsfg_pace: every present of the frame goes to the pacer thread (GPU first, no semaphore)
+        // and this thread waits for the frame before, like the ordinary path, instead of presenting here.
+        static const bool s_lsfg_pace = [] {
+            const char* e = std::getenv("CYP_LSFG_PACE");
+            const bool on = e && *e == '1';
+            if (on) CYP_LOGW(kTag, "CYP_LSFG_PACE=1: LSFG presents on the pacer thread after the GPU, no semaphores (P41)");
+            return on;
+        }();
+        if (!s_lsfg_pace) fg_pacer::flush();
+        const uint64_t lsfg_prev = in_flight::push(pp.submit_seq, 1);
         // The game's frame period as measured (smoothed; a gap over 250 ms starts it again): the generated frames
         // and the real one are spread evenly over it.
         static std::mutex s_period_mtx;
@@ -440,11 +454,23 @@ void present_after_commit(const PendingPresent& pp) {
             step_ns = static_cast<int64_t>(period_ns / static_cast<double>(pp.gen_count + 1));
         }
         // `ok` (the "Present #N ok=" log line) is the first generated frame's result: the frame itself goes out later.
-        ok = present_image_now(pp.gen_image[0], pp.swap_gen, pp.gen_sem[0], pp.submit_seq);
-        for (uint32_t g = 1; g < pp.gen_count; ++g) {
-            fg_pacer::enqueue({pp.gen_image[g], pp.swap_gen, pp.gen_sem[g], pp.submit_seq, now + step_ns * g});
+        if (s_lsfg_pace) {
+            for (uint32_t g = 0; g <= pp.gen_count; ++g) {
+                const bool real = g == pp.gen_count;
+                fg_pacer::Item it{real ? pp.image_index : pp.gen_image[g], pp.swap_gen,
+                                  real ? pp.wait_sem : pp.gen_sem[g], pp.submit_seq, now + step_ns * g};
+                it.lsfg = true;
+                fg_pacer::enqueue(it);
+            }
+            ok = true;  // the result comes later, on the pacer thread
+            in_flight::wait(lsfg_prev);
+        } else {
+            ok = present_image_now(pp.gen_image[0], pp.swap_gen, pp.gen_sem[0], pp.submit_seq);
+            for (uint32_t g = 1; g < pp.gen_count; ++g) {
+                fg_pacer::enqueue({pp.gen_image[g], pp.swap_gen, pp.gen_sem[g], pp.submit_seq, now + step_ns * g});
+            }
+            fg_pacer::enqueue({pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, now + step_ns * pp.gen_count});
         }
-        fg_pacer::enqueue({pp.image_index, pp.swap_gen, pp.wait_sem, pp.submit_seq, now + step_ns * pp.gen_count});
         static std::atomic<uint64_t> s_fg_frames{0};
         const uint64_t n = s_fg_frames.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n == 1 || n % 600 == 0) {
@@ -454,6 +480,15 @@ void present_after_commit(const PendingPresent& pp) {
                      pp.gen_count, period_ns / 1e6, static_cast<double>(step_ns) / 1e6,
                      static_cast<unsigned long long>(fs.generated), static_cast<unsigned long long>(fs.game_frames),
                      static_cast<unsigned long long>(fs.left_out));
+            // P40: average wait for swapchain images on the presenting thread since the last line.
+            static uint64_t s_w0 = 0, s_p0 = 0;
+            const uint64_t w = fg_present::g_fg_acquire_wait_ns.load(std::memory_order_relaxed);
+            const uint64_t pl = fg_present::g_fg_acquire_plans.load(std::memory_order_relaxed);
+            CYP_LOGI(kTag, "Frame generation: presenting thread waited %.2f ms per game frame for swapchain images "
+                     "(%llu frames)", pl > s_p0 ? (w - s_w0) / 1e6 / static_cast<double>(pl - s_p0) : 0.0,
+                     static_cast<unsigned long long>(pl - s_p0));
+            s_w0 = w;
+            s_p0 = pl;
         }
     }
     {
@@ -463,6 +498,7 @@ void present_after_commit(const PendingPresent& pp) {
         std::lock_guard slock(s_present_stats_mtx);
         uint64_t fnum = g_present_count.fetch_add(1, std::memory_order_relaxed) + 1;
         frame_probe::on_present(fnum, g_total_draw_count.load(std::memory_order_relaxed));
+        liveness::on_present(fnum);
         flash_probe::process();
         static std::atomic<int64_t> last_fps_ns{0};
         static uint64_t last_frames = 0;
@@ -488,9 +524,13 @@ void present_after_commit(const PendingPresent& pp) {
         alloc_log::on_present(fnum, vk::VkContext::now_ns());
         vk::perf_hint::on_present(now_ns, g_stat_gpu_busy_ns.load(std::memory_order_relaxed),
                                   g_paced_period_ns.load(std::memory_order_relaxed));
+        alloc_log::note_cpu(fnum);
         maybe_save_pipeline_cache();
+        maybe_dump_buffer_ranges(fnum);
+        bisect_tick(fnum);
         log_frame_pacing(fnum, g_total_draw_count.load(std::memory_order_relaxed));
         skin_stats::maybe_log(now_ns, fnum);
+        bufcopy_stats::maybe_log(now_ns, fnum);
         lrz_stats::maybe_log(now_ns, fnum);
         cs_tg_stats::maybe_log(now_ns, fnum);
         if (!ok || fnum <= 5 || (fnum % 120) == 0) {

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
@@ -36,6 +37,123 @@ namespace cyport::gfx::metal::air {
 //
 // Since v37 the pass also orders every uniform constant-load chain of the entry block (hoisted or not, also in
 // single-block shaders) by load level at the top of the entry block; see the comment above kLevelBudgetWords.
+// CYP_RESOLVE_PTRS: picks the uniform pointer loads of the entry block (and of the hoisted chains) that the runtime
+// resolves on the CPU per draw. A pointer loaded `depth` hops from a [[buffer(0..7)]] root (constant offsets only,
+// depth <= 3) is a candidate; the chosen ones are the candidates with a use other than addressing another candidate
+// (the frontier), so every remaining memory round of the chain is the data load itself. Their ancestors become dead
+// code. When the frontier does not fit the stage's push-constant budget nothing is resolved.
+template <class UniformLoad>
+static void plan_resolved_pointers(AirModule& mod, const std::string& fn_name, const std::vector<uint8_t>& hoist,
+                                   const std::vector<int32_t>& def, const std::vector<int64_t>& memo_off,
+                                   UniformLoad& uniform_const_load) {
+    mod.resolved_ptrs.clear();
+    if (mod.stage != ShaderStage::Vertex && mod.stage != ShaderStage::Fragment) return;  // draws only
+    const size_t nv = mod.values.size();
+    const size_t ni = mod.insts.size();
+    const uint32_t budget = kResolvedMax;
+    auto inst_of = [&](uint32_t vid) -> const AirInst* {
+        return (vid < nv && def[vid] >= 0) ? &mod.insts[static_cast<size_t>(def[vid])] : nullptr;
+    };
+    auto is_ptr_type = [&](uint32_t tid) { return tid < mod.types.size() && mod.types[tid].kind == AirType::Pointer; };
+    // Base of an address: through GEP / pointer bitcast to a parameter or a load (UINT32_MAX: something else).
+    auto base_of = [&](uint32_t vid) -> uint32_t {
+        for (int d = 0; d < 32 && vid < nv; ++d) {
+            if (mod.values[vid].kind == AirValue::Param) return vid;
+            const AirInst* in = inst_of(vid);
+            if (in == nullptr || in->args.empty()) return UINT32_MAX;
+            if (in->rec_code == 20 /* LOAD */) return vid;
+            if (in->rec_code == 43 /* GEP */ || (in->rec_code == 3 /* CAST */ && in->op_kind == 11 /* BITCAST */)) {
+                vid = in->args[0];
+                continue;
+            }
+            return UINT32_MAX;
+        }
+        return UINT32_MAX;
+    };
+    // [[buffer(n)]] slot of a parameter (UINT32_MAX: not an inline push-constant buffer).
+    auto param_slot = [&](uint32_t vid) -> uint32_t {
+        const uint32_t pi = mod.values[vid].param_idx;
+        for (const AirParamMeta& pm : mod.param_meta) {
+            if (pm.arg_idx == pi && (pm.semantic == "air.buffer" || pm.semantic == "air.indirect_buffer") &&
+                pm.location_idx < kPcInlineBufs) {
+                return pm.location_idx;
+            }
+        }
+        return UINT32_MAX;
+    };
+    std::unordered_map<uint32_t, AirModule::ResolvedPtr> cand;  // load value -> chain
+    for (size_t i = 0; i < ni; ++i) {
+        const AirInst& in = mod.insts[i];
+        if (!(in.bb_idx == 0 || hoist[i]) || !is_ptr_type(in.explicit_type) || !uniform_const_load(in)) continue;
+        const uint32_t addr = in.args[0];
+        const uint32_t b = base_of(addr);
+        if (b == UINT32_MAX || memo_off[addr] < 0 || memo_off[addr] > 0xFFFF) continue;
+        AirModule::ResolvedPtr r;
+        r.val_idx = in.val_idx;
+        if (mod.values[b].kind == AirValue::Param) {
+            r.slot = param_slot(b);
+            if (r.slot == UINT32_MAX) continue;
+            r.depth = 1;
+            r.off[0] = static_cast<uint32_t>(memo_off[addr]);
+        } else {
+            auto it = cand.find(b);  // insts are in dominance order within the entry chain: the parent comes first
+            if (it == cand.end() || it->second.depth >= 3) continue;
+            r = it->second;
+            r.val_idx = in.val_idx;
+            r.off[r.depth++] = static_cast<uint32_t>(memo_off[addr]);
+        }
+        cand[in.val_idx] = r;
+    }
+    if (cand.empty()) return;
+    // Frontier: candidates used by anything but the address of another candidate's load.
+    std::unordered_set<uint32_t> ext;
+    for (size_t i = 0; i < ni; ++i) {
+        const AirInst& in = mod.insts[i];
+        const bool addr_inst = in.rec_code == 43 /* GEP */ || (in.rec_code == 3 /* CAST */ && in.op_kind == 11);
+        for (size_t k = 0; k < in.args.size(); ++k) {
+            const uint32_t a = in.args[k];
+            if (a >= nv) continue;
+            if (addr_inst && k == 0) continue;  // judged at the address's own users
+            const uint32_t b = base_of(a);
+            if (b == UINT32_MAX || !cand.count(b)) continue;
+            if (in.rec_code == 20 /* LOAD */ && k == 0 && cand.count(in.val_idx)) continue;
+            ext.insert(b);
+        }
+        for (const auto& pin : in.phi_incoming) {  // phi operands are not in args
+            const uint32_t b = pin.first >= 0 && static_cast<uint64_t>(pin.first) < nv
+                                   ? base_of(static_cast<uint32_t>(pin.first)) : UINT32_MAX;
+            if (b != UINT32_MAX && cand.count(b)) ext.insert(b);
+        }
+    }
+    std::vector<AirModule::ResolvedPtr> out;
+    uint32_t max_depth = 0;
+    for (size_t i = 0; i < ni; ++i) {
+        const uint32_t v = mod.insts[i].val_idx;
+        if (!ext.count(v)) continue;
+        const auto& r = cand.at(v);
+        max_depth = std::max(max_depth, r.depth);
+        out.push_back(r);
+    }
+    // Too many: resolve the first hop only (its loads feed every deeper pointer), one round less instead of two.
+    std::vector<AirModule::ResolvedPtr> d1;
+    for (size_t i = 0; i < ni; ++i) {
+        const auto it = cand.find(mod.insts[i].val_idx);
+        if (it != cand.end() && it->second.depth == 1) d1.push_back(it->second);
+    }
+    if (std::getenv("CYP_RESOLVE_STATS")) {
+        std::fprintf(stderr, "RESOLVE %s stage=%d cand=%zu frontier=%zu d1=%zu maxdepth=%u budget=%u\n",
+                     fn_name.c_str(), static_cast<int>(mod.stage), cand.size(), out.size(), d1.size(), max_depth,
+                     budget);
+    }
+    if (out.size() > budget) {
+        if (d1.size() > budget) return;
+        out = std::move(d1);
+    }
+    mod.resolved_ptrs = std::move(out);
+    CYP_LOGD("AIR2SPV", "%s: %zu pointers resolved on the CPU (depth <= %u)", fn_name.c_str(),
+             mod.resolved_ptrs.size(), max_depth);
+}
+
 void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
     if (translator_env_switches() & 1u) return;  // CYP_NO_CONST_HOIST (a disk cache variant of its own)
     // 64 vec4 of constant file. The a7xx FS / CS constant file holds ~448-512 vec4; fs:7249 used 16 vec4 of push
@@ -187,6 +305,10 @@ void hoist_uniform_constant_loads(AirModule& mod, const std::string& fn_name) {
                 if (mod.insts[static_cast<size_t>(c)].rec_code == 20 /* LOAD */) ++n_loads;
             }
         }
+    }
+
+    if (translator_env_switches() & 4u) {
+        plan_resolved_pointers(mod, fn_name, hoist, def, memo_off, uniform_const_load);
     }
 
     // Entry-block terminator (the entry block is the leading run of bb_idx 0 instructions).

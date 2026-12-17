@@ -98,6 +98,11 @@
         };
         struct BlitEncoder : objc::ObjcObject {
             CypMTLCommandBuffer* cmd_buf = nullptr;
+            uint32_t buf_copies = 0;                    // copyFromBuffer calls recorded (bufcopy_stats)
+            VkBuffer last_src = VK_NULL_HANDLE, last_dst = VK_NULL_HANDLE;
+            // cyport_bufcopy_batch: regions not yet recorded, all src -> dst of last_src / last_dst, one block class.
+            VkBufferCopy pend[16];
+            uint8_t pend_n = 0, pend_cls = 0;
         };
         struct StencilDesc : objc::ObjcObject {
             uint64_t stencil_cmp = 7;
@@ -302,6 +307,18 @@
                     sci.anisotropyEnable = aniso ? VK_TRUE : VK_FALSE;
                     sci.maxAnisotropy = aniso ? std::min(static_cast<float>(sd->max_anisotropy), g_vk->max_sampler_anisotropy())
                                               : 1.0f;
+                    // EXPERIMENT cyport_max_aniso N (CYP_MAX_ANISO): clamp every sampler's anisotropy to N; 1 = off.
+                    static const int max_aniso_clamp = [] {
+                        const char* e = ::getenv("CYP_MAX_ANISO");
+                        return e ? std::atoi(e) : 0;
+                    }();
+                    if (aniso && max_aniso_clamp > 0) {
+                        sci.maxAnisotropy = std::min(sci.maxAnisotropy, static_cast<float>(max_aniso_clamp));
+                        if (max_aniso_clamp <= 1) {
+                            sci.anisotropyEnable = VK_FALSE;
+                            sci.maxAnisotropy = 1.0f;
+                        }
+                    }
                     // MTLSamplerBorderColor TransparentBlack 0 / OpaqueBlack 1 / OpaqueWhite 2 applies to
                     // ClampToBorderColor; ClampToZero always reads transparent black. Without this every border
                     // sampler (shadow/projector lookups outside their atlas tile) read transparent black.

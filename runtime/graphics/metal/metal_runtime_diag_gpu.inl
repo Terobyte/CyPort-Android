@@ -26,8 +26,9 @@ std::atomic<bool> g_cb_trace_used{false};  // g_cb_trace got an entry in this ru
 std::array<std::string, 8> g_recent_submits;
 uint64_t g_recent_submit_seq = 0;
 
+constexpr size_t kTraceCap = 6000;  // characters; a trace longer than this takes nothing more
 void trace_append(std::string& t, const std::string& item) {
-    if (t.size() > 6000) return;
+    if (t.size() > kTraceCap) return;
     size_t last = t.rfind(' ');
     if (t.compare(last == std::string::npos ? 0 : last + 1, std::string::npos, item) == 0) return;
     if (!t.empty()) t.push_back(' ');
@@ -49,7 +50,13 @@ void trace_cb(CypMTLCommandBuffer* cb, const std::string& item) {
     }
     if (!cb->trace) cb->trace = new std::string();
     trace_append(*cb->trace, item);
+    if (cb->trace->size() > kTraceCap) cb->trace_full.store(true, std::memory_order_relaxed);
     cb->trace_busy.store(false, std::memory_order_release);
+}
+// True when trace_cb(cb, ...) would add nothing: the caller can skip building the item (and its own "changed since
+// the last traced one" bookkeeping, which only exists to call trace_cb less often).
+inline bool trace_cb_full(const CypMTLCommandBuffer* cb) {
+    return cb->trace_full.load(std::memory_order_relaxed) && !legacy_record_paths();
 }
 // The trace a command buffer built in itself (empty if none); the command buffer no longer has one afterwards.
 std::string take_cb_trace(CypMTLCommandBuffer* cb) {
@@ -60,6 +67,7 @@ std::string take_cb_trace(CypMTLCommandBuffer* cb) {
     }
     std::string* own = cb->trace;
     cb->trace = nullptr;
+    cb->trace_full.store(false, std::memory_order_relaxed);
     cb->trace_busy.store(false, std::memory_order_release);
     if (own) {
         t = std::move(*own);
@@ -102,6 +110,11 @@ bool g_bc_forensic = false;  // set by set_debug_options()
 // ("GPU profile" / "GPU top"), driver shader statistics and ir3 dumps. Off = none of them (and no HUD GPU load
 // fallback). Forensic breadcrumbs still bring their own timestamps.
 bool g_perf_diag = true;  // set by set_debug_options()
+// MetalDebugOptions::perf_diag_source: who decided g_perf_diag (log lines only).
+uint8_t g_perf_diag_source = 0;
+const char* perf_diag_source_text(uint8_t src) {
+    return src == 1 ? "marker cyport_perf_diag" : src == 2 ? "marker cyport_no_perf_diag" : "launcher";
+}
 // MetalDebugOptions::force_shader_quirks (marker cyport_shader_quirks): translation variants forced on top of what
 // the device needs; applied where the device's own needs are decided (driver self-test, subgroup properties).
 std::atomic<uint32_t> g_force_shader_quirks{0};
@@ -573,6 +586,11 @@ std::string profile_unit_key(const std::string& d, int& cat) {
         const size_t e1 = token_end(0);
         const size_t e2 = e1 < d.size() ? token_end(e1 + 1) : e1;
         std::string key = d.substr(0, e2);
+        if (const size_t gr = d.find(" groups=", e2); gr != std::string::npos) {  // grid size: tells a full-res pass from a small one
+            const std::string g = d.substr(gr, token_end(gr + 1) - gr);
+            // 1D grids (NxNx... "x1x1") follow the element count and change every frame: keeping them would split one shader into many rows
+            if (g.size() < 4 || g.compare(g.size() - 4, 4, "x1x1") != 0) key += g;
+        }
         if (const size_t tg = d.find(" tg=", e2); tg != std::string::npos) {
             key += d.substr(tg, token_end(tg + 1) - tg);
         }
@@ -608,7 +626,8 @@ void init_gpu_timestamps(VkDevice dev) {
     }
     g_ts_period_ns = props.limits.timestampPeriod;
     g_ts_mask = bits >= 64 ? ~0ULL : ((1ULL << bits) - 1);
-    CYP_LOGI(kTag, "GPU timestamps on: period %.3f ns, %u valid bits", g_ts_period_ns, bits);
+    CYP_LOGI(kTag, "GPU timestamps on (%s): period %.3f ns, %u valid bits",
+             g_perf_diag ? perf_diag_source_text(g_perf_diag_source) : "forensic breadcrumbs", g_ts_period_ns, bits);
 }
 
 // Completion thread, after the command buffer's fence signalled.
@@ -753,7 +772,7 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
     std::vector<std::pair<std::string, ProfileAgg>> rows(agg.begin(), agg.end());
     std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.second.sum_ms > b.second.sum_ms; });
     const double total = cat_ms[0] + cat_ms[1] + cat_ms[2];
-    for (size_t i = 0; i < std::min<size_t>(16, rows.size()); ++i) {
+    for (size_t i = 0; i < std::min<size_t>(64, rows.size()); ++i) {
         const ProfileAgg& a = rows[i].second;
         char dv[96] = "";
         if (a.draws) {
@@ -780,7 +799,7 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
                 : "";
         CYP_LOGI(kTag, "GPU per render target (render passes by first attachment, %zu targets)%s:", rows_rt.size(),
                  null_note.c_str());
-        for (size_t i = 0; i < std::min<size_t>(8, rows_rt.size()); ++i) {
+        for (size_t i = 0; i < std::min<size_t>(32, rows_rt.size()); ++i) {
             const RtAgg& a = rows_rt[i].second;
             CYP_LOGI(kTag, "  GPU rt %2zu: %6.2f ms/frame (%4.1f%% of render passes) %5.1f passes/frame, %5.1f load it, "
                      "%4.0f draws/frame (%4.1f us/draw): %s fmt=%u n=%u%s",
@@ -791,7 +810,7 @@ void log_gpu_timing_window(double secs, uint64_t frames) {
                      a.ds ? " +ds" : "");
         }
     }
-    for (size_t i = 0; i < std::min<size_t>(3, top.size()); ++i) {
+    for (size_t i = 0; i < std::min<size_t>(8, top.size()); ++i) {
         const SlowUnit& u = top[i];
         CYP_LOGI(kTag, "  slow GPU unit %8.2f ms (avg %.2f ms/frame, x%u): %s",
                  u.max_ms, u.sum_ms / fdiv, u.count, u.desc.c_str());

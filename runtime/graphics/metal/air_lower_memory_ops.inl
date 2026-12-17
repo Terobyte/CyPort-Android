@@ -214,8 +214,11 @@ void AirLowering::lower_gep(const AirInst& inst) {
             return;
         }
         // Generic path: the index values as written (peeled constant addends are not used here).
+        // GEP indices are signed (LLVM: narrower indices are sign-extended to the pointer width). Zero-extending
+        // an i32 -1 with a 16-byte stride put the address 64 GiB past the buffer: the UCHE page faults at
+        // 0x51_xxxx_xxxx (buffers at 0x41_...) seen in every Turnip run, and the DEVICE_LOST hangs (cache v47).
         for (const auto& [idx_vid, stride] : dyn_terms) {
-            uint32_t iv64 = ensure_u64(get_val(idx_vid), mod.values[idx_vid].type_id);
+            uint32_t iv64 = ensure_s64(get_val(idx_vid), mod.values[idx_vid].type_id);
             uint32_t mul_id = spv.alloc_id();
             spv.emit_op(132 /* OpIMul */, {t_u64, mul_id, iv64, spv.const_u64(stride)});
             uint32_t nxt = spv.alloc_id();
@@ -259,6 +262,39 @@ void AirLowering::lower_load(const AirInst& inst) {
     uint32_t pvi = inst.args[0];
     uint32_t res_t = map_type(inst.explicit_type);
     uint32_t out_id = spv.alloc_id();
+    if (auto rit = resolved_k.find(inst.val_idx); rit != resolved_k.end() && res_t == t_u64) {
+        // CYP_RESOLVE_PTRS: the runtime resolved this argument-buffer pointer on the CPU for the draw.
+        const uint32_t k = rit->second;
+        const bool frag = fn.stage == ShaderStage::Fragment;
+        const uint32_t n_inline = frag ? kPcResolvedInlineB : kPcResolvedInlineA;
+        auto pc_load = [&](uint32_t member) {
+            const uint32_t bp = spv.alloc_id();
+            spv.emit_op(65 /* OpAccessChain */,
+                        {spv.type_pointer(kSpvStoragePushConstant, t_u64), bp, var_pc, spv.const_u32(member)});
+            const uint32_t v = spv.alloc_id();
+            spv.emit_op(61 /* OpLoad */, {t_u64, v, bp});
+            return v;
+        };
+        if (k < n_inline) {
+            out_id = pc_load(kPcFirstResolvedInline + (frag ? kPcResolvedInlineA : 0u) + k);
+        } else {
+            const uint32_t table = pc_load(frag ? kPcResolvedBdaB : kPcResolvedBdaA);
+            const uint32_t addr = spv.alloc_id();
+            spv.emit_op(128 /* OpIAdd */, {t_u64, addr, table, spv.const_u64(8ULL * (k - n_inline))});
+            out_id = emit_stage_args_load(t_u64, 8, addr);
+        }
+        AirValue& dv = mod.values[inst.val_idx];
+        dv.is_physical_ptr = true;
+        dv.guarded_spv_id = guard_addr(out_id, &dv.guard_mask);
+        dv.guarded_off = 0;
+        dv.guarded_dyn = 0;
+        dv.guarded_dyn_signed = false;
+        dv.guarded_dyn_base = 0;
+        dv.guarded_root = dv.guarded_spv_id;
+        dv.spv_id = out_id;
+        dv.spv_type = res_t;
+        return;
+    }
     if (auto mit = multi_ptrs.find(pvi); mit != multi_ptrs.end()) {
         // Load every candidate and keep the selected one.
         const MultiLocalPtr& m = mit->second;

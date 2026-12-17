@@ -1,6 +1,7 @@
 #include "metal_api.hpp"
 #include "metal_shaders.hpp"
 #include "indexed_draw_split.hpp"
+#include "draw_fence_policy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -132,12 +133,14 @@ vk::VkContext* g_vk = nullptr;
 #include "metal_runtime_present_layer.inl"
 
 // Present path: FSR 1 / SGSR 1 upscaler, drawable composite, frame generation: metal_runtime_present.inl
+#include <cstdlib>
 #include "metal_runtime_present.inl"
 
 // Swapchain textures, frame pacing and -nextDrawable: metal_runtime_present_drawable.inl
 #include "metal_runtime_present_drawable.inl"
 
 // GPU completion tracking: metal_runtime_submit_completion.inl
+#include "metal_runtime_diag_frame_ts.inl"
 #include "metal_runtime_submit_completion.inl"
 
 // Vulkan call accounting and the frame pacing log: metal_runtime_diag_perf_log.inl
@@ -151,6 +154,9 @@ vk::VkContext* g_vk = nullptr;
 
 // Frame probe (per-frame CPU / GPU pacing diagnostics): metal_runtime_frame_probe.inl
 #include "metal_runtime_frame_probe.inl"
+
+// Render-target liveness diagnostics (CYP_LIVENESS): metal_runtime_diag_liveness.inl
+#include "metal_runtime_diag_liveness.inl"
 
 // Render passes and the render command encoder: metal_runtime_rec_render_encoder.inl
 #include "metal_runtime_rec_render_encoder.inl"
@@ -341,6 +347,7 @@ void set_debug_options(const MetalDebugOptions& opts) {
         g_debug_opts = opts;
         g_bc_forensic = opts.gpu_breadcrumbs;
         g_perf_diag = opts.perf_diagnostics;
+        g_perf_diag_source = opts.perf_diag_source;
         g_dump_dir_ready = false;
         g_dump_dir_failed = false;
     }
@@ -353,6 +360,8 @@ void set_debug_options(const MetalDebugOptions& opts) {
     sync_test::g_sites.store(opts.sync_test_sites, std::memory_order_relaxed);
     sync_test::g_serial.store(opts.sync_test_serial, std::memory_order_relaxed);
     g_args_delay_frames.store(opts.args_ring_delay, std::memory_order_relaxed);
+    g_draw_fence = opts.draw_fence;
+    g_draw_fence_min = opts.draw_fence_min;
     g_depth_clamp_allowed.store(opts.depth_clamp, std::memory_order_relaxed);
     {
         // Logged at start and whenever the value changes (set_debug_options may be called again).
@@ -431,9 +440,16 @@ void set_debug_options(const MetalDebugOptions& opts) {
     }
     CYP_LOGI(kTag,
              "Metal debug options: dump_dir='%s' dump_all_fallback_air=%d swap_fullscreen_debug_vs=%d "
-             "perf_diagnostics=%d",
+             "perf_diagnostics=%d (%s)",
              opts.dump_dir.c_str(), opts.dump_all_fallback_air ? 1 : 0, opts.swap_fullscreen_debug_vs ? 1 : 0,
-             opts.perf_diagnostics ? 1 : 0);
+             opts.perf_diagnostics ? 1 : 0, perf_diag_source_text(opts.perf_diag_source));
+    g_rp_narrow = opts.rp_narrow_deps;
+    CYP_LOGI(kTag, "Render pass narrow dependencies (cyport_rp_narrow_deps): %s",
+             g_rp_narrow ? "ON - a game render pass directly after another one in the same command buffer (no "
+                           "memory-writing command in between, no shader writes in the earlier pass, no heap "
+                           "aliasing) begins without DRAW_INDIRECT / VERTEX_INPUT / index / vertex / indirect reads "
+                           "in its external dependency (experiment)"
+                         : "off (full external dependency at every render pass begin)");
     g_gbuffer_null_fs = opts.gbuffer_null_fs;
     if (g_gbuffer_null_fs) {
         CYP_LOGW(kTag, "EXPERIMENT (cyport_gbuffer_null_fs): G-buffer pipelines (depth + >= 3 colors, the first "

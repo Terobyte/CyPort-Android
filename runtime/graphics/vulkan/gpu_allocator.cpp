@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 
@@ -31,6 +32,17 @@ constexpr KindLimits kLimits[2] = {
 constexpr int64_t kActiveNs = 10'000'000'000LL;    // a pool allocated from this recently is "in use"
 constexpr int64_t kIdleBlockNs = 4'000'000'000LL;  // an empty block older than this is freed (unless needed)
 constexpr int64_t kTickNs = 500'000'000LL;          // the reserve thread looks at the pools at least this often
+
+// cyport_pool_spare (CYP_POOL_SPARE): a pool in use also keeps one free range of max_alloc, not only low_water bytes.
+// 12-15 log 210557: the image pool had 269.5 MiB free but its largest range was 4.3 MiB, so a game thread made a
+// 32 MiB block itself (22.8 ms, a 54 ms frame). Costs at most one block (32 MiB) more.
+bool pool_spare_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("CYP_POOL_SPARE");
+        return e && *e && *e != '0';
+    }();
+    return on;
+}
 
 // TLSF classes: below 4 KiB one class per 256 B granule (first level 0), above that 16 classes per power of two.
 constexpr unsigned kSlLog = 4;
@@ -282,6 +294,9 @@ void GpuAllocator::start() {
         stop_ = false;
     }
     thread_ = std::thread([this] { reserve_main(); });
+    if (pool_spare_on()) {
+        CYP_LOGI(kTag, "GPU allocator: cyport_pool_spare on (a pool in use keeps one free range of its largest size)");
+    }
     CYP_LOGI(kTag, "GPU allocator (M1): on | buffers in %llu MiB blocks (up to %llu MiB each, %llu MiB kept free in a "
              "pool in use), images in %llu MiB blocks (up to %llu MiB, %llu MiB kept free) | blocks made and freed on "
              "thread cyp-gpu-reserve",
@@ -649,13 +664,15 @@ void GpuAllocator::tick(bool trim_all) {
                 {
                     std::lock_guard lk(p.mtx);
                     const bool active = p.last_alloc_ns != 0 && now - p.last_alloc_ns < kActiveNs;
-                    grow = !trim_all && active && !p.disabled && p.free_bytes < p.lim.low_water;
+                    grow = !trim_all && active && !p.disabled &&
+                           (p.free_bytes < p.lim.low_water || (pool_spare_on() && p.largest_free() < p.lim.max_alloc));
                 }
                 if (grow) {
                     std::lock_guard g(p.grow_mtx);
                     {
                         std::lock_guard lk(p.mtx);  // a game thread may have grown it meanwhile
-                        grow = !p.disabled && p.free_bytes < p.lim.low_water;
+                        grow = !p.disabled && (p.free_bytes < p.lim.low_water ||
+                                               (pool_spare_on() && p.largest_free() < p.lim.max_alloc));
                     }
                     std::unique_ptr<Block> b = grow ? make_block(p) : nullptr;
                     std::lock_guard lk(p.mtx);
@@ -674,6 +691,21 @@ void GpuAllocator::tick(bool trim_all) {
                             if (now - b->empty_since_ns < kIdleBlockNs) continue;
                             // A pool in use keeps its low-water mark of free space.
                             if (active && p.free_bytes - (b->size - b->fence_bytes) < p.lim.low_water) continue;
+                            // cyport_pool_spare: nor the last free range of max_alloc (the other blocks lack one).
+                            if (active && pool_spare_on()) {
+                                bool other = false;
+                                for (const auto& o : p.blocks) {
+                                    if (o.get() == b.get() || !o->fl_bitmap || o->free_bytes < p.lim.max_alloc) continue;
+                                    const unsigned fl = fls64(o->fl_bitmap);
+                                    for (unsigned sl = 0; sl < kSl && !other; ++sl) {
+                                        for (Node* n = o->heads[fl][sl]; n && !other; n = n->next_free) {
+                                            other = n->size >= p.lim.max_alloc;
+                                        }
+                                    }
+                                    if (other) break;
+                                }
+                                if (!other) continue;
+                            }
                         }
                         for (Node* n = b->first; n;) {
                             Node* next = n->next_phys;

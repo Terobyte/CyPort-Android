@@ -178,9 +178,12 @@ public:
     // Constant buffers through push-descriptor UBOs (Qualcomm's driver only; on by default since 0.1.279, +2-3 fps measured
     // by the user; the launcher A/B switch of 0.1.272-0.1.278 is gone); read in init().
     void set_ubo_cbuffers_requested(bool on) { ubo_cbuffers_requested_ = on; }
+    // Marker cyport_turnip_ubo: the UBO path on every driver, not only Qualcomm's (Turnip perf experiment, 12-15).
+    void set_ubo_cbuffers_any_driver(bool on) { ubo_cbuffers_any_driver_ = on; }
     // Launcher A/B experiment (EXP 0x100000): robustImageAccess left off. It makes out-of-bounds image access defined (the
     // 1x1 fallback descriptors), and may cost texture instructions on Qualcomm's driver; read in init().
     void set_robust_image_off(bool on) { robust_image_off_ = on; }
+    void set_robust_buffer_on(bool on) { robust_buffer_on_ = on; }
     bool suballocation_enabled() const { return allocator_ != nullptr; }
     GpuAllocator* allocator() { return allocator_.get(); }
     // The block buffer over a sub-allocated resource's range (GPU fills of a new texture's memory).
@@ -312,6 +315,7 @@ public:
     // dualSrcBlend: Metal [[color(0), index(1)]] outputs and MTLBlendFactorSource1* blend factors.
     bool dual_src_blend_enabled() const { return has_dual_src_blend_; }
     bool depth_clamp_dynamic_enabled() const { return has_dyn_depth_clamp_; }
+    bool list_restart_enabled() const { return has_list_restart_; }
     // depthClamp feature (enabled whenever offered): depthClampEnable in a pipeline's rasterization state.
     bool depth_clamp_enabled() const { return has_depth_clamp_; }
     // MTLSamplerDescriptor.maxAnisotropy > 1 / MTLSamplerAddressModeMirrorClampToEdge.
@@ -448,6 +452,7 @@ private:
     bool has_depth_clamp_ = false;
     bool has_dual_src_blend_ = false;
     bool has_dyn_depth_clamp_ = false;
+    bool has_list_restart_ = false;
     bool has_sampler_aniso_ = false;
     float max_sampler_aniso_ = 1.0f;
     bool has_mirror_clamp_ = false;
@@ -460,8 +465,10 @@ private:
     bool module_ids_requested_ = true;
     bool has_module_ids_ = false;
     bool ubo_cbuffers_requested_ = true;
+    bool ubo_cbuffers_any_driver_ = false;
     bool clip_distance_emulated_ = false;
     bool robust_image_off_ = false;
+    bool robust_buffer_on_ = false;  // cyport_robust_buffers marker (diagnostic)
     bool ubo_cbuffers_ = false;
     bool driver_is_qualcomm_ = false;
     PFN_vkCmdPushDescriptorSetKHR push_descriptor_set_ = nullptr;

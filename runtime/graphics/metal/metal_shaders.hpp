@@ -76,6 +76,13 @@ bool subgroup_clustered_supported();
 // the first frames, 0.1.106-0.1.119). metal_runtime's driver self-test measures it at start-up; when it is broken
 // the translator splits with OpUConvert and a 32-bit shift. Like the flag above it selects a cache variant.
 void set_u64_split_by_bitcast_ok(bool ok);
+// Upper bound of valid buffer addresses for the shader pointer guard, in 4 GiB units (addresses with a high word at
+// or above it read the null buffer; writes go to the sink). Default 256 (1 TiB). Adreno (kgsl hands out GPU
+// addresses from 0x40_0000_0000) uses 0x50: the game reads with uint index -1 (16-byte elements land 64 GiB past
+// the buffer, 0x51_xxxx_xxxx), which reads zeros on Apple GPUs but page-faults Adreno and sometimes hangs it
+// (DEVICE_LOST, 0.1.313). A value other than 256 selects its own cache variant (_q64).
+void set_wild_addr_limit_hi(uint32_t hi);
+uint32_t wild_addr_limit_hi();
 bool u64_split_by_bitcast_ok();
 
 // Whether a subgroup broadcast may name a lane that is not running. Reading the first lane of each 32-lane half of
@@ -105,6 +112,14 @@ void set_clip_distance_emulated(bool on);
 bool clip_distance_emulated();
 // The kUboSet bindings a module declares (bit b = binding b).
 uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words);
+// CYP_RESOLVE_PTRS: the pointer chains a module wants resolved per draw (its kResolveTag OpSourceExtension), in
+// push-constant / table order. Empty for every other module.
+struct ResolveChain {
+    uint32_t slot = 0;
+    uint32_t depth = 0;
+    uint32_t off[3]{};
+};
+std::vector<ResolveChain> spirv_resolve_chains(const std::vector<uint32_t>& words);
 
 // Developer environment switches that change the translator's output, read once: 1 = CYP_NO_CONST_HOIST (no
 // constant-load hoisting). Bit 2 was CYP_NO_CFG_STRUCT until 0.1.231: the CFG structurizer is now the only path
@@ -246,13 +261,30 @@ bool translate_air_to_spirv(
 //        instructions; Qualcomm: -1 % / -5.7 %).
 //      * S14: a merge construct whose body ends in one Switch, or is one loop left to the merge, is lowered without
 //        the single-iteration loop around it, like the plain if/else join since v35 (PlanItem::sel).
-constexpr uint32_t kShaderCacheVersion = 46;
+// v47: device-memory GEPs sign-extend i32 indices (generic path, ensure_s64). Zero-extension sent arr[-1] 64 GiB
+//      past a 16-byte-stride buffer: constant UCHE page faults at 0x51_xxxx_xxxx on Turnip and DEVICE_LOST hangs.
+constexpr uint32_t kShaderCacheVersion = 47;
 
 // Push-constant layout shared by the translator and metal_runtime's PushConstantsData: 5 u64 members (StageArgs
 // table addresses of VS / FS / CS, null buffer, texture-buffer table), then kPcInlineBufs u64 buffer addresses of
 // the vertex or compute stage (member kPcFirstInlineBuf..) and kPcInlineBufs of the fragment stage.
 constexpr uint32_t kPcFirstInlineBuf = 5;
 constexpr uint32_t kPcInlineBufs = 8;
+// CYP_RESOLVE_PTRS: after the inline buffers, kPcResolvedA u64 pointers of the vertex / compute stage and kPcResolvedB
+// of the fragment stage, resolved on the CPU per draw (AirModule::resolved_ptrs). 21 + 11 u64 = 256 bytes, Turnip's
+// push-constant limit.
+// Members: the u64 address of the vertex / compute stage's table of the rest (args ring, kPcResolvedBdaA) and the
+// fragment stage's (kPcResolvedBdaB), then the first kPcResolvedInlineA / kPcResolvedInlineB pointers themselves.
+constexpr uint32_t kPcResolvedBdaA = kPcFirstInlineBuf + 2 * kPcInlineBufs;
+constexpr uint32_t kPcResolvedBdaB = kPcResolvedBdaA + 1;
+constexpr uint32_t kPcFirstResolvedInline = kPcResolvedBdaB + 1;
+constexpr uint32_t kPcResolvedInlineA = 4;
+constexpr uint32_t kPcResolvedInlineB = 5;
+constexpr uint32_t kPcMembers = kPcFirstResolvedInline + kPcResolvedInlineA + kPcResolvedInlineB;
+static_assert(kPcMembers * 8 <= 256, "Turnip maxPushConstantsSize");
+constexpr uint32_t kResolvedMax = 48;  // pointers per stage (inline + table)
+// "cyp.resolve:" + per pointer "slot,depth,off0,off1,off2;" (OpSourceExtension of a CYP_RESOLVE_PTRS module).
+constexpr const char* kResolveTag = "cyp.resolve:";
 // GPU-fault deny lists are carried over from cache versions >= this one. Raise it to kShaderCacheVersion when a
 // translator fix may cure shaders on the list, so they are retried once (v9 retried v8's: 85e8 hung on
 // simdgroup barriers; v10 retries 704 / 7249, whose wild pointer reads the wild-address guard now catches;
@@ -318,6 +350,9 @@ PretranslateStats pretranslate_metallib_files(const std::vector<std::string>& fi
 // Shaders this run translates as stubs because of gpu_faults.txt (the game's picture is incomplete): shown in the
 // in-game overlay; the launcher lists the file and can reset it.
 uint32_t gpu_fault_stub_count();
+// Diagnostic (marker cyport_stub_shaders): these "<stage>:<hash12>" tags run as stubs this run, as if gpu_faults.txt
+// had blamed them on this driver. Call after init_shader_disk_cache. Returns how many tags were taken.
+uint32_t add_forced_stub_shaders(const std::string& words);
 
 // Appends a shader tag ("cs:<12 hex>", as in shader_stage_tag + shader_hash_hex(fn, 6)) that GPU forensics blamed
 // for a DEVICE_LOST to gpu_faults.txt. Returns how many faults are now blamed on it with this driver (it runs as a
@@ -399,6 +434,8 @@ public:
     uint32_t alloc_id() { return next_id_++; }
     void add_capability(uint32_t cap);
     void add_extension(const char* ext);
+    // OpSourceExtension (debug section): runtime metadata that rides along in the module and its disk cache.
+    void add_source_extension(const std::string& text);
     uint32_t import_ext_inst(const char* name);
     void set_memory_model(uint32_t addr_model, uint32_t mem_model);
     void add_entry_point(uint32_t exec_model, uint32_t fn_id, const char* name, const std::vector<uint32_t>& iface);
@@ -473,6 +510,7 @@ private:
     std::vector<uint32_t> ext_imports_;
     std::vector<uint32_t> entry_points_;
     std::vector<uint32_t> exec_modes_;
+    std::vector<uint32_t> debug_;
     std::vector<uint32_t> annotations_;
     std::vector<uint32_t> types_consts_;
     std::vector<uint32_t> functions_;

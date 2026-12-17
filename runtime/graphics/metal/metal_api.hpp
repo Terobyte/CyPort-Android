@@ -71,6 +71,13 @@ struct MetalDebugOptions {
     // Performance diagnostics (launcher switch): sampled GPU timestamps ("GPU profile" / "GPU top" log lines),
     // driver shader statistics and ir3 dumps of hot pipelines. Off removes their GPU and CPU cost.
     bool perf_diagnostics = true;
+    // Where perf_diagnostics came from (log lines only): 0 = the launcher, 1 = marker file cyport_perf_diag (on),
+    // 2 = marker file cyport_no_perf_diag (off).
+    uint8_t perf_diag_source = 0;
+    // EXPERIMENT (marker file cyport_rp_narrow_deps): a game render pass that directly follows another game render
+    // pass in the same VkCommandBuffer (nothing recorded in between that writes memory, no shader in the earlier pass
+    // writes memory) begins with an external dependency without DRAW_INDIRECT / VERTEX_INPUT and their reads.
+    bool rp_narrow_deps = false;
 
     // PSO library (empty = off): every pipeline state the game creates is recorded here, version independent,
     // so warm_up_pipelines() can rebuild them into the VkPipelineCache before the game starts.
@@ -145,6 +152,10 @@ struct MetalDebugOptions {
     // on with a barrier between chunks, 3 = forced on without it. Threshold in indices, 0 = 6144.
     uint32_t split_indexed_draws = 0;
     uint32_t split_indexed_threshold = 0;
+    // Marker file cyport_draw_fence (Cp2077Markers::draw_fence): 0 off, 1 all draws, 2 indexed draws, 3 budget;
+    // min count (budget mode: indices x instances between markers, 0 = 60000).
+    uint32_t draw_fence = 0;
+    uint32_t draw_fence_min = 0;
     // ARM Mali only: forensic runs (GPU breadcrumbs) record each draw's buffer arguments on the CPU (Mali has no
     // VK_AMD_buffer_marker), so a DEVICE_LOST fault pointer found in game memory can be traced to the draws that were
     // given it. false = marker file cyport_no_mali_draw_records.

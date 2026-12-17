@@ -609,6 +609,10 @@ bool ensure_targets(uint32_t w, uint32_t h) {
 // for the composited drawable this command buffer presents, and acquires a swapchain image for each. The wait for
 // an image may take a display refresh, which is why it must not happen under the recording lock (it would stop
 // every thread that records). The engine's own state is only ever touched from the presenting thread.
+// P40 diagnostics: time the presenting thread spent in plan()'s acquire loop, and how many plans reached it.
+std::atomic<uint64_t> g_fg_acquire_wait_ns{0};
+std::atomic<uint64_t> g_fg_acquire_plans{0};
+
 void plan(CypMTLCommandBuffer* cb, Frame& out) {
     CypCAMetalDrawable* d = cb->pending_present;
     if (!d || !d->composite || !framegen::armed()) return;
@@ -647,7 +651,15 @@ void plan(CypMTLCommandBuffer* cb, Frame& out) {
     out.planned = planned;
 
     VkDevice dev = g_vk->device();
-    const int64_t budget_ns = framegen::display_period_ns() + 1'000'000;
+    // P40 (cyport_lsfg_acq_ms): a shorter acquire budget. Under FIFO the wait for a free image can take a whole
+    // refresh per generated frame on the presenting thread, which then delays the game's next frame.
+    static const int64_t s_budget_override_ns = [] {
+        const char* e = std::getenv("CYP_LSFG_ACQ_MS");
+        return e ? static_cast<int64_t>(std::atof(e) * 1e6) : int64_t{-1};
+    }();
+    const int64_t budget_ns =
+        s_budget_override_ns >= 0 ? s_budget_override_ns : framegen::display_period_ns() + 1'000'000;
+    const int64_t wait_t0 = mono_now_ns();
     for (uint32_t got = 0; got < planned; ++got) {
         const VkSemaphore sem = acquire_semaphore(dev);  // reused or new (R6)
         if (sem == VK_NULL_HANDLE) break;
@@ -677,6 +689,8 @@ void plan(CypMTLCommandBuffer* cb, Frame& out) {
         out.acquire_sem[got] = sem;
         out.count = got + 1;
     }
+    g_fg_acquire_wait_ns.fetch_add(static_cast<uint64_t>(mono_now_ns() - wait_t0), std::memory_order_relaxed);
+    g_fg_acquire_plans.fetch_add(1, std::memory_order_relaxed);
 }
 
 // Under the recording lock (cb_commit_locked): the engine's passes for drawable `d` (about to be composited by the

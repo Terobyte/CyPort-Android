@@ -159,6 +159,16 @@ struct AirModule {
     // insts[0 .. entry_uniform_prefix) are the uniform constant-load chain members hoist_uniform_constant_loads put at
     // the top of the entry block (pure, read-only, the same value in every invocation).
     uint32_t entry_uniform_prefix = 0;
+    // CYP_RESOLVE_PTRS (translator_env_switches bit 4): uniform pointer loads the runtime resolves on the CPU per
+    // draw (plan_resolved_pointers). Entry k is read from push-constant member kPcFirstResolved + stage base + k
+    // instead of being loaded: the pointer at [[buffer(slot)]] + off[0], then (+ off[1]) ... depth hops.
+    struct ResolvedPtr {
+        uint32_t val_idx = 0;
+        uint32_t slot = 0;
+        uint32_t depth = 0;
+        uint32_t off[3]{};
+    };
+    std::vector<ResolvedPtr> resolved_ptrs;
     // Forward references (an operand defined later in bitcode order; legal when its block dominates the use
     // but is laid out after it): the record carries the operand's type, kept here until the value exists.
     std::unordered_map<uint32_t, uint32_t> fwd_ref_types;

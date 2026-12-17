@@ -260,6 +260,17 @@ bool ensure_bindless_infra() {
         const uint32_t forced = g_force_shader_quirks.load(std::memory_order_relaxed);
         set_subgroup_clustered_supported(clustered && !(forced & 1u));
         set_subgroup_inactive_source_unsafe(!g_vk->is_mesa_turnip() || (forced & 8u) != 0);
+        {
+            // Adreno: shader reads past 0x50_0000_0000 are wild (kgsl buffers start at 0x40_0000_0000), see
+            // set_wild_addr_limit_hi. Marker cyport_wild_1tb keeps the old 1 TiB bound (A/B).
+            struct stat st{};
+            const bool keep = ::stat("/sdcard/cyport-android/cyport_wild_1tb", &st) == 0;
+            const bool adreno = p2.properties.vendorID == 0x5143;
+            if (adreno && !keep) set_wild_addr_limit_hi(0x50);
+            CYP_LOGI(kTag, "Shader pointer guard: addresses below 0x%llx are buffers, the rest read zeros%s",
+                     static_cast<unsigned long long>(wild_addr_limit_hi()) << 32,
+                     adreno && keep ? " (marker cyport_wild_1tb)" : "");
+        }
         if (forced != 0) {
             CYP_LOGW(kTag, "SHADER QUIRKS forced (cyport_shader_quirks, mask %u): %s%s%s -- shaders are translated as "
                      "for Qualcomm's driver (own cache variant, the first start translates them again); diagnostic, "
@@ -373,14 +384,23 @@ bool ensure_bindless_infra() {
         std::memset(g_breadcrumb_buf.mapped, 0, kBcSlots * 4);
         // Adreno 830 (Odin3 / 8 Elite shadow-pass DEVICE_LOST at a random time, docs/workarounds.md): every run is a
         // forensic run, so the first crash already names the draw (the user's wish: no second run to reproduce it).
+        // Odin3 fork: only on the Qualcomm driver, where the hunt is still open. Turnip runs the shadow passes without
+        // the fault (12-08, 10+ min), and forensic mode costs it a buffer marker after every draw (a wait for idle on
+        // Turnip), a barrier after every dispatch and a timestamp on every command buffer. The launcher's Debug ->
+        // "GPU breadcrumbs" switch still turns it on for any driver.
         if (!g_bc_forensic && device::gpu_model_code() == 0x830) {
-            g_bc_forensic = true;
-            CYP_LOGI(kTag, "GPU breadcrumbs: forensic in every run on Adreno 830 (open DEVICE_LOST hunt; slower)");
+            if (g_vk->is_mesa_turnip()) {
+                CYP_LOGI(kTag, "GPU breadcrumbs: forensic NOT forced on Adreno 830 + Turnip (stable there; faster)");
+            } else {
+                g_bc_forensic = true;
+                CYP_LOGI(kTag, "GPU breadcrumbs: forensic in every run on Adreno 830 (open DEVICE_LOST hunt; slower)");
+            }
         }
         if (g_perf_diag || g_bc_forensic) {
             init_gpu_timestamps(dev);
         } else {
-            CYP_LOGI(kTag, "GPU timestamps off (launcher: performance diagnostics disabled): no GPU profile in the log");
+            CYP_LOGI(kTag, "GPU timestamps off (%s: performance diagnostics disabled): no GPU profile in the log",
+                     perf_diag_source_text(g_perf_diag_source));
         }
         // Per-draw breadcrumbs (metal_runtime_diag_gpu.inl): forensic runs on drivers with VK_AMD_buffer_marker.
         if (g_bc_forensic) {
@@ -416,6 +436,23 @@ bool ensure_bindless_infra() {
                                    "(index buffers readable in the DEVICE_LOST report)");
                 }
             }
+        }
+    }
+
+    if (g_draw_fence != 0 && g_draw_fence_buf.buffer == VK_NULL_HANDLE) {
+        if (!g_vk->write_buffer_marker() ||
+            !g_vk->create_buffer(256, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                                 g_draw_fence_buf)) {
+            CYP_LOGW(kTag, "Draw fence (cyport_draw_fence): unavailable (no VK_AMD_buffer_marker or no buffer)");
+            g_draw_fence = 0;
+            g_draw_fence_buf = {};
+        } else {
+            CYP_LOGW(kTag, "Draw fence (cyport_draw_fence): buffer marker %s %u indices%s",
+                     g_draw_fence == 3 ? "every (budget)" : g_draw_fence == 2 ? "after indexed draws above"
+                                                                              : "after draws above",
+                     g_draw_fence == 3 && g_draw_fence_min == 0 ? 60000u : g_draw_fence_min,
+                     g_draw_fence == 3 ? " of indexed work, and around indexed indirect draws" : "/vertices");
         }
     }
 

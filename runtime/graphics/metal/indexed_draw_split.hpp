@@ -13,8 +13,10 @@
 
 namespace cyport::gfx::metal::draw_split {
 
-// Index count of a chunk by default: the value of the driver fork (branch turnip-cyberpunk2077-indexed-draw-split).
-constexpr uint32_t kDefaultThreshold = 6144;
+// Index count of a chunk by default. The driver fork (branch turnip-cyberpunk2077-indexed-draw-split) uses 6144; on
+// Odin 3 (Turnip Gen8 V39) 24576 survived the same runs with fewer chunks and +4 fps (2026-12-08, 54.3 -> 58.1 at
+// 60 Hz). The marker cyport_split_indexed_draws with a number still sets any other value.
+constexpr uint32_t kDefaultThreshold = 24576;
 // Smallest threshold a marker may set (smaller values are raised to it): a chunk must hold more than a strip overlap.
 constexpr uint32_t kMinThreshold = 16;
 

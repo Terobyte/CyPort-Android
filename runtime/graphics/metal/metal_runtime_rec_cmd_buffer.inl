@@ -85,7 +85,7 @@ void* queue_command_buffer(CypMTLCommandQueue*, objc::SEL) {
         cb->upload_n = 0;
         // Metal tracks hazards across command buffers of a queue (and encodeWaitForEvent orders them);
         // Vulkan submissions on one queue may overlap. Order everything earlier before this buffer.
-        {
+        if (!(barrier_diet_bits() & 1u)) {  // cyport_barrier_diet cbstart: Turnip's tu_init_hw already waits for idle
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;

@@ -3,6 +3,7 @@
 #include "cp2077_cvars.hpp"
 #include "cp2077_markers.hpp"
 #include "cp2077_memory_budget.hpp"
+#include "turnip_render_mode.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -302,6 +303,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.dump_all_fallback_air = cfg.shader_debug;
     mdo.swap_fullscreen_debug_vs = cfg.shader_debug;
     mdo.perf_diagnostics = cfg.perf_diagnostics;
+    mdo.perf_diag_source = m.no_perf_diag ? 2 : m.perf_diag ? 1 : 0;
+    mdo.rp_narrow_deps = m.rp_narrow_deps;
     apply_ab_switches(cfg, mdo);
 
     mdo.gpu_breadcrumbs = cfg.gpu_breadcrumbs || m.breadcrumbs_next_run;
@@ -334,6 +337,8 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     mdo.args_ring_delay = m.args_ring_delay;
     mdo.split_indexed_draws = m.split_indexed_draws;  // logged by the Metal layer once the GPU is known
     mdo.split_indexed_threshold = m.split_indexed_threshold;
+    mdo.draw_fence = m.draw_fence;
+    mdo.draw_fence_min = m.draw_fence_min;
     mdo.mali_draw_records = m.mali_draw_records;  // ARM Mali only (ensure_bindless_infra)
     // The launcher's Debug A/B switch does the same as the marker file (default 16 presents); the file's N wins.
     if (mdo.args_ring_delay == 0 && (cfg.ab_flags & RunnerConfig::kExpArgsRingDelay) != 0) {
@@ -351,16 +356,29 @@ void configure_metal(const RunnerConfig& cfg, const MarkerSettings& m) {
     // (<data_dir>/shader_cache/v<kShaderCacheVersion>/); see metal_shaders.hpp.
     const std::string cache_dir = gfx::metal::init_shader_disk_cache(
         cfg.data_dir + "/shader_cache", cfg.vk_driver_lib.empty() ? std::string("system") : cfg.vk_driver_lib);
+    if (!cache_dir.empty() && !m.stub_shaders.empty()) {
+        CYP_LOGW("CYP_RUN", "cyport_stub_shaders: %u shaders run as stubs",
+                 gfx::metal::add_forced_stub_shaders(m.stub_shaders));
+    }
     if (!cache_dir.empty()) {
         // IR3_SHADER_DEBUG changes the code ir3 generates, but nothing guarantees it is part of Turnip's pipeline
         // cache key: a cache filled without the flag would hand back the old binaries and hide its effect.
-        std::string suffix;
-        for (char c : cfg.ir3_shader_debug) {
-            const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
-            suffix.push_back(alnum ? c : '-');
-        }
-        mdo.pipeline_cache_path = cache_dir + (suffix.empty() ? "/vk_pipeline_cache.bin"
-                                                              : "/vk_pipeline_cache_ir3-" + suffix + ".bin");
+        // The same holds for cyport_tu_extra (TU_DEBUG flags such as push_consts_per_stage change how constants
+        // are loaded): its own cache file, so an A/B never runs binaries built for the other setting.
+        auto clean = [](const std::string& in) {
+            std::string out;
+            for (char c : in) {
+                const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+                out.push_back(alnum ? c : '-');
+            }
+            return out;
+        };
+        const std::string suffix = clean(cfg.ir3_shader_debug);
+        const std::string tu_suffix = clean(m.tu_extra);
+        std::string name = "/vk_pipeline_cache";
+        if (!suffix.empty()) name += "_ir3-" + suffix;
+        if (!tu_suffix.empty()) name += "_tu-" + tu_suffix;
+        mdo.pipeline_cache_path = cache_dir + name + ".bin";
     }
     // Version independent (init_shader_disk_cache only prunes v<N> folders): survives translator bumps.
     mdo.pso_library_dir = cfg.data_dir + "/shader_cache/pso_library";
@@ -406,15 +424,24 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
         for (char& c : drv) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
         const bool turnip = !cfg.vk_driver_lib.empty() &&
                             (drv.find("freedreno") != std::string::npos || drv.find("turnip") != std::string::npos);
-        if (turnip && !tu_mode) {
-            if (m.turnip_gmem || (cfg.ab_flags & RunnerConfig::kExpTurnipAuto) != 0) {
-                CYP_LOGW(kTag, "Turnip picks GMEM or sysmem per render pass itself (%s; single-frame dark objects in "
-                         "GMEM on v27 A8xx, docs/workarounds.md)",
+        // Gen8 V39 (2026-12-08): 0.1.306 let Turnip choose GMEM there. It survived 20 min in a light corridor, but
+        // a dense bar scene hit DEVICE_LOST twice within minutes, and the A8xx Turnip builds themselves still say
+        // "GMEM rendering produces glitchy picture on A830 (write page faults)" up to Mainline v31. A GPU write page
+        // fault is a DEVICE_LOST, so sysmem is forced on every Turnip again; the marker cyport_turnip_gmem or the
+        // launcher A/B switch still gives the choice back to Turnip (the GMEM fps gain was never measured against a
+        // clean sysmem base: that 59.4 fps run had forensic breadcrumbs on).
+        const auto mode = turnip_mode::decide(turnip, tu_mode, m.turnip_gmem,
+                                              (cfg.ab_flags & RunnerConfig::kExpTurnipAuto) != 0, m.turnip_sysmem);
+        if (mode != turnip_mode::Mode::Untouched) {
+            if (mode == turnip_mode::Mode::DriverChooses) {
+                CYP_LOGW(kTag, "Turnip picks GMEM or sysmem per render pass itself (%s); A830 GMEM is known to "
+                         "page-fault in dense scenes",
                          m.turnip_gmem ? "marker cyport_turnip_gmem" : "launcher A/B switch");
             } else {
                 tu_debug += tu_debug.empty() ? "sysmem" : ",sysmem";
-                CYP_LOGI(kTag, "Turnip: render passes in sysmem (TU_DEBUG +sysmem): its GMEM path leaves single-frame "
-                         "dark objects on v27 A8xx; the marker cyport_turnip_gmem turns this off");
+                CYP_LOGI(kTag, "Turnip: render passes in sysmem (TU_DEBUG +sysmem, %s): its A8xx GMEM path "
+                         "page-faults (DEVICE_LOST) in dense scenes and left dark objects on v27",
+                         m.turnip_sysmem ? "marker cyport_turnip_sysmem" : "default");
             }
         }
     }
@@ -430,6 +457,10 @@ gfx::vk::VkDriverConfig configure_driver(const RunnerConfig& cfg, const MarkerSe
     }
     if (!m.vk_validation.empty()) {
         ::setenv("CYPORT_VK_VALIDATION", m.vk_validation.c_str(), 1);  // read by VkContext::create_instance
+    }
+    if (!m.tu_extra.empty()) {
+        tu_debug += tu_debug.empty() ? m.tu_extra : "," + m.tu_extra;
+        CYP_LOGW(kTag, "cyport_tu_extra: TU_DEBUG += %s", m.tu_extra.c_str());
     }
     if (!tu_debug.empty()) {
         ::setenv("TU_DEBUG", tu_debug.c_str(), 1);
@@ -489,6 +520,9 @@ bool init_vulkan(const RunnerConfig& cfg, const MarkerSettings& m, const gfx::vk
     // DXVK / vkd3d-proton review item 1: pipelines named by module identifier (A/B bit: always from SPIR-V).
     vk_ctx.set_module_identifiers_requested((cfg.ab_flags & RunnerConfig::kAbLegacyModuleIds) == 0);
     vk_ctx.set_robust_image_off((cfg.ab_flags & RunnerConfig::kExpNoRobustImage) != 0);
+    vk_ctx.set_ubo_cbuffers_requested(m.ubo_cbuffers);
+    vk_ctx.set_ubo_cbuffers_any_driver(m.turnip_ubo);
+    vk_ctx.set_robust_buffer_on(m.robust_buffers);
     if (!vk_ctx.init(cfg.window, cfg.width, cfg.height, &vk_driver)) {
         CYP_LOGE(kTag, "VkContext init failed (window=%p)", static_cast<void*>(cfg.window));
         return false;
@@ -700,12 +734,127 @@ bool run_game(loader::LoadedImage* main_img, const std::string& exe_path, const 
 
 }  // namespace
 
-int run_cp2077(const RunnerConfig& cfg) {
+int run_cp2077(const RunnerConfig& cfg_in) {
+    RunnerConfig cfg = cfg_in;  // markers below may add A/B bits
     const std::string log_dir = start_logging(cfg);
     const GamePaths paths = prepare_process(cfg);
     prepare_fsr3_upscaler_option(cfg);
+    sync_user_settings_bridge(cfg);
     const MarkerSettings markers = read_marker_settings(cfg.game_root, log_dir);
+    cfg.ab_flags |= markers.extra_ab_flags;
+    if (markers.perf_diag) cfg.perf_diagnostics = true;
+    if (markers.no_perf_diag) cfg.perf_diagnostics = false;  // wins over cyport_perf_diag
     apply_marker_switches(markers);
+    if (!markers.ir3_debug.empty()) cfg.ir3_shader_debug = markers.ir3_debug;  // marker wins over the launcher
+    // Perf test: one extra memory round in every shader preamble (translator switch, own shader cache variant).
+    if (markers.extra_round) {
+        ::setenv("CYP_EXTRA_PREAMBLE_ROUND", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_extra_round: CYP_EXTRA_PREAMBLE_ROUND=1 (perf test)");
+    }
+    if (markers.quad_reduce) {
+        ::setenv("CYP_QUAD_REDUCE", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_quad_reduce: CYP_QUAD_REDUCE=1 (fragment SIMD-group reductions over the quad)");
+    }
+    if (!markers.bufcopy_batch.empty()) {
+        ::setenv("CYP_BUFCOPY_BATCH", markers.bufcopy_batch.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_bufcopy_batch: CYP_BUFCOPY_BATCH=%s", markers.bufcopy_batch.c_str());
+    }
+    if (markers.max_aniso > 0) {
+        ::setenv("CYP_MAX_ANISO", std::to_string(markers.max_aniso).c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_max_aniso: CYP_MAX_ANISO=%d", markers.max_aniso);
+    }
+    if (markers.lane_reduce) {
+        ::setenv("CYP_LANE_REDUCE", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_lane_reduce: CYP_LANE_REDUCE=1 (compute SIMD-group reductions over one lane)");
+    }
+    if (markers.liveness) {
+        ::setenv("CYP_LIVENESS", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_liveness: CYP_LIVENESS=1");
+    }
+    if (markers.pool_spare) {
+        ::setenv("CYP_POOL_SPARE", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_pool_spare: CYP_POOL_SPARE=1");
+    }
+    if (markers.wf_preheader) {
+        ::setenv("CYP_WF_PREHEADER", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_wf_preheader: CYP_WF_PREHEADER=1 (waterfall guard through a preheader)");
+    }
+    if (markers.sg_fence_drop) {
+        ::setenv("CYP_SG_FENCE_DROP", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_sg_fence_drop: CYP_SG_FENCE_DROP=1 (subgroup shared-memory fences dropped)");
+    }
+    if (markers.fence_merge) {
+        ::setenv("CYP_FENCE_MERGE", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_fence_merge: CYP_FENCE_MERGE=1 (repeated image fences dropped)");
+    }
+    if (!markers.probe_skip.empty()) {
+        ::setenv("CYP_PROBE_SKIP", markers.probe_skip.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_probe_skip: CYP_PROBE_SKIP=%s", markers.probe_skip.c_str());
+    }
+    if (markers.frame_ts) {
+        ::setenv("CYP_FRAME_TS", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_frame_ts: CYP_FRAME_TS=1");
+    }
+    if (!markers.dead_work.empty()) {
+        ::setenv("CYP_DEAD_WORK", markers.dead_work.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_dead_work: CYP_DEAD_WORK=%s", markers.dead_work.c_str());
+    }
+    if (!markers.bd_pred.empty()) {
+        ::setenv("CYP_BD_PRED", markers.bd_pred.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_bd_pred: CYP_BD_PRED=%s", markers.bd_pred.c_str());
+    }
+    if (markers.force_split) {
+        ::setenv("CYP_FORCE_SPLIT", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_force_split: CYP_FORCE_SPLIT=1");
+    }
+    if (!markers.depth_unroll.empty()) {
+        ::setenv("CYP_DEPTH_UNROLL", markers.depth_unroll.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_depth_unroll: CYP_DEPTH_UNROLL=%s", markers.depth_unroll.c_str());
+    }
+    if (!markers.skin_reuse.empty()) {
+        ::setenv("CYP_SKIN_REUSE", markers.skin_reuse.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_skin_reuse: CYP_SKIN_REUSE=%s", markers.skin_reuse.c_str());
+    }
+    if (markers.lsfg_fp16) {
+        ::setenv("CYP_LSFG_FP16", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_lsfg_fp16: CYP_LSFG_FP16=1");
+    }
+    if (markers.lsfg_pace) {
+        ::setenv("CYP_LSFG_PACE", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_lsfg_pace: CYP_LSFG_PACE=1");
+    }
+    if (!markers.adpf_mode.empty()) {
+        ::setenv("CYP_ADPF_MODE", markers.adpf_mode.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_adpf_mode: CYP_ADPF_MODE=%s", markers.adpf_mode.c_str());
+    }
+    if (!markers.lsfg_acq_ms.empty()) {
+        ::setenv("CYP_LSFG_ACQ_MS", markers.lsfg_acq_ms.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_lsfg_acq_ms: CYP_LSFG_ACQ_MS=%s", markers.lsfg_acq_ms.c_str());
+    }
+    if (markers.ao_tile) {
+        ::setenv("CYP_AO_TILE", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_ao_tile: CYP_AO_TILE=1");
+    }
+    if (markers.vol_lds) {
+        ::setenv("CYP_VOL_LDS", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_vol_lds: CYP_VOL_LDS=1");
+    }
+    if (markers.material_gate) {
+        ::setenv("CYP_MATERIAL_GATE", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_material_gate: CYP_MATERIAL_GATE=1");
+    }
+    if (!markers.bounds_cull.empty()) {
+        ::setenv("CYP_BOUNDS_CULL", markers.bounds_cull.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_bounds_cull: CYP_BOUNDS_CULL=%s", markers.bounds_cull.c_str());
+    }
+    if (!markers.barrier_diet.empty()) {
+        ::setenv("CYP_BARRIER_DIET", markers.barrier_diet.c_str(), 1);
+        CYP_LOGW("CYP_RUN", "cyport_barrier_diet: CYP_BARRIER_DIET='%s'", markers.barrier_diet.c_str());
+    }
+    if (markers.resolve_ptrs) {
+        ::setenv("CYP_RESOLVE_PTRS", "1", 1);
+        CYP_LOGW("CYP_RUN", "cyport_resolve_ptrs: CYP_RESOLVE_PTRS=1 (argument-buffer pointers resolved per draw)");
+    }
     // 8 GB phone simulation: the game is told an 8 GB phone's RAM (when the setting is Auto) before anything sizes
     // itself from it (configure_metal's low-memory defaults, the memory budget); the balloon comes after Vulkan.
     if ((cfg.ab_flags & RunnerConfig::kExpRam8Gb) && darwin_reported_memory_override() == 0) {

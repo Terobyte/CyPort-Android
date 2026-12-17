@@ -324,6 +324,42 @@ void prepare_fsr3_upscaler_option(const RunnerConfig& cfg) {
 
 // ray_tracing: the Vulkan device has ray queries (docs/raytracing.md). MetalFX Frame Interpolation is always reported
 // as supported (docs/metalfx_frame_interpolation.md; the off marker of 0.1.182-0.1.197 is gone).
+// Settings bridge: the game keeps UserSettings.json in the app's private folder, which adb cannot reach on a release
+// build. At start, <cyport>/settings/apply.json (if present) replaces it and is renamed to applied.json; then the
+// file in use is copied to <cyport>/settings/live.json. tools/bd_gfx.sh drives both.
+static bool copy_whole_file(const std::string& from, const std::string& to) {
+    FILE* in = std::fopen(from.c_str(), "rb");
+    if (!in) return false;
+    std::string data;
+    char buf[65536];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof(buf), in)) > 0) data.append(buf, n);
+    std::fclose(in);
+    if (data.empty()) return false;
+    FILE* out = std::fopen(to.c_str(), "wb");
+    if (!out) return false;
+    const bool ok = std::fwrite(data.data(), 1, data.size(), out) == data.size();
+    return std::fclose(out) == 0 && ok;
+}
+
+void sync_user_settings_bridge(const RunnerConfig& cfg) {
+    const size_t slash = cfg.game_root.find_last_of('/');
+    if (slash == std::string::npos || slash == 0) return;
+    const std::string bridge = cfg.game_root.substr(0, slash) + "/settings";
+    const std::string dir = cfg.data_dir + "/home/Library/Application Support/CD Projekt Red/Cyberpunk 2077";
+    const std::string user = dir + "/UserSettings.json";
+    ensure_dir(bridge);
+    const std::string apply = bridge + "/apply.json";
+    if (::access(apply.c_str(), F_OK) == 0) {
+        ensure_dir(dir);
+        const bool ok = copy_whole_file(apply, user);
+        std::rename(apply.c_str(), (bridge + (ok ? "/applied.json" : "/apply_failed.json")).c_str());
+        CYP_LOGI(kTag, "settings bridge: %s -> UserSettings.json %s", apply.c_str(), ok ? "applied" : "FAILED");
+    }
+    const bool live = copy_whole_file(user, bridge + "/live.json");
+    CYP_LOGI(kTag, "settings bridge: live.json %s", live ? "written" : "not written (no saved settings yet)");
+}
+
 void apply_cp2077_patches(loader::LoadedImage* main_img, bool ray_tracing) {
     patch_eor3_without_sha3(main_img);
     patch_frint_without_frintts(main_img);

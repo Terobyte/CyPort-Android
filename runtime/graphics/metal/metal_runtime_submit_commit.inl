@@ -12,6 +12,7 @@ void cb_present_drawable(CypMTLCommandBuffer* cb, objc::SEL, CypCAMetalDrawable*
     cb->pending_present = drw;
     cb_queue_present(cb, drw);
     CypMTLTexture* tex = drw->texture;
+    if (tex) liveness::on_texture_use(cb, tex);
     if (drw->composite) {
         // The composite copy (recorded at commit) is this drawable's only swapchain write.
         if (!drw->acquire_taken && drw->acquire_sem != VK_NULL_HANDLE) {
@@ -256,6 +257,7 @@ void cb_number_locked(CypMTLCommandBuffer* cb) CYP_REQUIRES(g_submit_mtx) {
     cb->submit_ns = mono_now_ns();
     low_latency::note_commit(cb->submit_seq, cb->submit_ns, cb->pending_present != nullptr);
     frame_probe::on_commit(cb);
+    liveness::on_commit(cb);  // under g_submit_mtx: events join the sequence in queue (submission) order
     cb->status.store(2, std::memory_order_release);  // MTLCommandBufferStatusCommitted
 }
 
@@ -289,6 +291,7 @@ void cb_commit_locked(CypMTLCommandBuffer* cb, PendingPresent& pp, fg_present::F
     }
     flush_compute_writes_locked(cb);  // host reads / later command buffers see the last dispatches
     cb_record_present_locked(cb, fg_frame);
+    frame_ts::write_locked(cb);
     vkEndCommandBuffer(cb->cmd);
     cb_submit_locked(cb, pp, fg_frame);
 }

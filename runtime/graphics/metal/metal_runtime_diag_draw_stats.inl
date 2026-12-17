@@ -53,6 +53,61 @@ void maybe_log(int64_t now_ns, uint64_t present_count) {
 }
 }  // namespace skin_stats
 
+// Buffer-to-buffer copies of blit encoders (copyFromBuffer). On Turnip each vkCmdCopyBuffer is a 2D blit, and one whose
+// destination address or size is not a multiple of 64 bytes also takes a cache flush with a wait for idle
+// (tu_clear_blit.cc handle_buffer_unaligned_store). Their GPU time is a unit of its own in the GPU profile
+// ("blit buffer copies"); this line gives the counts per game frame.
+namespace bufcopy_stats {
+std::atomic<uint64_t> g_copies, g_unaligned, g_bytes, g_encoders, g_runs, g_calls, g_size[4];
+// EXPERIMENT cyport_bufcopy_batch (CYP_BUFCOPY_BATCH): copies of one blit encoder on the same buffer pair, with no
+// hazard between them, go out as one vkCmdCopyBuffer with several regions (same copies, same order; one cache flush
+// instead of one per copy). "ab": on and off in turns of 20 s, each switch logged, to compare inside one run.
+inline bool batch_on() {
+    static const int mode = [] {
+        const char* e = ::getenv("CYP_BUFCOPY_BATCH");
+        return !e || !*e ? 0 : std::strcmp(e, "ab") == 0 ? 2 : 1;
+    }();
+    if (mode < 2) return mode == 1;
+    static std::atomic<int> s_last{-1};
+    const int64_t now = std::chrono::duration_cast<std::chrono::seconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count();
+    const int on = static_cast<int>((now / 20) & 1);
+    if (s_last.exchange(on, std::memory_order_relaxed) != on) {
+        CYP_LOGI(kTag, "Buffer copy batching now %s (cyport_bufcopy_batch ab)", on ? "ON" : "OFF");
+    }
+    return on != 0;
+}
+inline void count_copy(uint64_t dst_addr, uint64_t size, bool new_run) {
+    g_copies.fetch_add(1, std::memory_order_relaxed);
+    g_bytes.fetch_add(size, std::memory_order_relaxed);
+    if ((dst_addr & 63) || (size & 63)) g_unaligned.fetch_add(1, std::memory_order_relaxed);
+    if (new_run) g_runs.fetch_add(1, std::memory_order_relaxed);
+    g_size[size <= 256 ? 0 : size <= 4096 ? 1 : size <= 65536 ? 2 : 3].fetch_add(1, std::memory_order_relaxed);
+}
+void maybe_log(int64_t now_ns, uint64_t present_count) {
+    static int64_t s_last_ns = 0;
+    static uint64_t s_last_frames = 0;
+    if (s_last_ns == 0) {
+        s_last_ns = now_ns;
+        s_last_frames = present_count;
+        return;
+    }
+    if (now_ns - s_last_ns < 10'000'000'000LL) return;
+    const double frames = static_cast<double>(std::max<uint64_t>(1, present_count - s_last_frames));
+    const double secs = static_cast<double>(now_ns - s_last_ns) / 1e9;
+    s_last_ns = now_ns;
+    s_last_frames = present_count;
+    auto take = [&](std::atomic<uint64_t>& a) { return a.exchange(0, std::memory_order_relaxed) / frames; };
+    const double c = take(g_copies), u = take(g_unaligned), b = take(g_bytes), e = take(g_encoders), r = take(g_runs);
+    const double calls = take(g_calls);
+    const double s0 = take(g_size[0]), s1 = take(g_size[1]), s2 = take(g_size[2]), s3 = take(g_size[3]);
+    CYP_LOGI(kTag, "Buffer copies %.1fs, per game frame: %.1f copies in %.1f blit encoders, %.1f calls, %.1f KiB | %.1f not aligned "
+             "to 64 bytes (each: cache flush + wait for idle on Turnip) | %.1f runs of copies on the same buffer pair "
+             "| sizes: up to 256 B %.1f, up to 4 KiB %.1f, up to 64 KiB %.1f, larger %.1f",
+             secs, c, e, calls, b / 1024.0, u, r, s0, s1, s2, s3);
+}
+}  // namespace bufcopy_stats
+
 // Why Turnip turns LRZ writes off in the G-buffer pass (log 184010: "incompatible stencil writes based on depth test
 // in s/r chain or secondary" from about draw 743 of ~1500). tu_lrz.cc keeps LRZ writes on in a render pass with
 // depth-dependent stencil writes only while every depth-writing draw "tags" stencil: compare ALWAYS, pass REPLACE,

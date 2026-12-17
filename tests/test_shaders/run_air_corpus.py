@@ -33,6 +33,9 @@ FRAGMENTS = [METAL / f"{n}.inl" for n in (
 SOURCES = [ROOT / "tests" / "test_shaders" / "air_corpus_main.cpp"] + TRANSLATOR + [
     METAL / "metal_shaders.cpp",
     METAL / "spirv_relaxed.cpp",  # metal_shaders.cpp calls it (P3 experiment)
+    METAL / "spirv_loop_unroll.cpp",
+    METAL / "spirv_bw_passes.cpp",
+    METAL / "spirv_skin_reuse.cpp",
 ]
 
 

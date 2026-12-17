@@ -99,6 +99,7 @@ struct CypMTLRenderCommandEncoder : objc::ObjcObject {
     // Vertex buffers as VkBuffer + offset, for the PSO's vertex input bindings (vkCmdBindVertexBuffers).
     VkBuffer vb_buf[32]{};
     VkDeviceSize vb_off[32]{};
+    VkDeviceSize vb_end[32]{};       // size of vb_buf (0 = unknown): an offset at or past it is bound as zeros
     VkDeviceSize vb_base_off[32]{};  // offset of the bound MTLBuffer inside vb_buf (setVertexBufferOffset: adds to it)
     uint64_t vb_stride[32]{};        // attributeStride of the *:attributeStride: setters (0 = not given)
     // Vertex / index buffer bindings this encoder last recorded into rec->cmd (redundant binds are skipped). Valid
@@ -125,6 +126,10 @@ struct CypMTLRenderCommandEncoder : objc::ObjcObject {
     // recorded in this pass, reported with its timing as "{d=<draws> v=<vertices>}".
     uint32_t prof_draws = 0;
     uint64_t prof_verts = 0;
+    // Vertex source statistics (count_vertex_source): this encoder's draws and vertices by vertex source, added to
+    // g_stat_draws_vin / g_stat_draws_pulled / g_stat_verts_* once per pass (add_vertex_source_pass) and zeroed.
+    uint32_t vsrc_draws_vin = 0, vsrc_draws_pulled = 0;
+    uint64_t vsrc_verts_vin = 0, vsrc_verts_pulled = 0;
     // Per-draw breadcrumbs (forensic mode with VK_AMD_buffer_marker, draw_breadcrumb_locked): this encoder's draws in
     // recording order. A sub-encoder's list joins its root's when the parallel encoder ends; the root's (or a plain
     // encoder's) goes to its render-pass breadcrumb at endEncoding. Null until the first marked draw.

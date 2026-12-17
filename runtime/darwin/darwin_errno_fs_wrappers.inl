@@ -447,8 +447,7 @@ extern "C" void* darwin_opendir(const char* name) {
             user_dir = g_user_data_dir;
         }
         struct stat st {};
-        if (!user_dir.empty() && ::stat((user_dir + "/config_overrides/user.ini").c_str(), &st) == 0 &&
-            S_ISREG(st.st_mode)) {
+        if (!engine_user_ini_override(user_dir, &st).empty()) {
             wrap->extra_name = "user.ini";
             CYP_LOGI(kTag, "Engine config override listed as '%s/user.ini'", dir.c_str());
         }

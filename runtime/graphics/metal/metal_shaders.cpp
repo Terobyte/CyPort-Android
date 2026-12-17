@@ -598,6 +598,25 @@ uint32_t record_gpu_fault_shader(const std::string& tag, const std::string& cont
     return ++g_gpu_fault_strikes[tag];
 }
 
+uint32_t add_forced_stub_shaders(const std::string& words) {
+    uint32_t n = 0;
+    std::lock_guard lock(g_disk_cache_mtx);
+    for (size_t i = 0; i < words.size();) {
+        const size_t b = words.find_first_not_of(" \t\r\n,", i);
+        if (b == std::string::npos) break;
+        const size_t e = std::min(words.find_first_of(" \t\r\n,", b), words.size());
+        const std::string tag = words.substr(b, e - b);
+        i = e;
+        if (tag.size() != 15 || tag[2] != ':') continue;
+        if (g_gpu_fault_deny.insert(tag).second) {
+            ++n;
+            CYP_LOGW(kTag, "Shader %s runs as a STUB this run (marker cyport_stub_shaders, diagnostic)", tag.c_str());
+        }
+    }
+    g_gpu_fault_stubs.fetch_add(n, std::memory_order_relaxed);
+    return n;
+}
+
 uint32_t gpu_fault_stub_count() { return g_gpu_fault_stubs.load(std::memory_order_relaxed); }
 
 void get_shader_disk_cache_stats(uint64_t& hits, uint64_t& stores) {
@@ -615,6 +634,10 @@ void set_u64_split_by_bitcast_ok(bool ok) { g_u64_bitcast_split.store(ok, std::m
 
 bool u64_split_by_bitcast_ok() { return g_u64_bitcast_split.load(std::memory_order_relaxed); }
 
+void set_wild_addr_limit_hi(uint32_t hi) { g_wild_addr_hi.store(hi ? hi : 256u, std::memory_order_relaxed); }
+
+uint32_t wild_addr_limit_hi() { return g_wild_addr_hi.load(std::memory_order_relaxed); }
+
 void set_subgroup_inactive_source_unsafe(bool unsafe) {
     g_sg_inactive_unsafe.store(unsafe, std::memory_order_relaxed);
 }
@@ -628,6 +651,41 @@ bool ubo_cbuffers() { return g_ubo_cbuffers.load(std::memory_order_relaxed); }
 void set_clip_distance_emulated(bool on) { g_clip_emulated.store(on, std::memory_order_relaxed); }
 
 bool clip_distance_emulated() { return g_clip_emulated.load(std::memory_order_relaxed); }
+
+std::vector<ResolveChain> spirv_resolve_chains(const std::vector<uint32_t>& words) {
+    std::vector<ResolveChain> out;
+    for (size_t i = 5; i < words.size();) {
+        const uint32_t wc = words[i] >> 16, op = words[i] & 0xFFFFu;
+        if (wc == 0 || i + wc > words.size() || op == 54 /* OpFunction */) break;
+        if (op == 4 /* OpSourceExtension */ && wc >= 2) {
+            const char* s = reinterpret_cast<const char*>(&words[i + 1]);
+            const size_t max_len = (wc - 1) * 4;
+            const std::string text(s, strnlen(s, max_len));
+            const size_t tl = std::strlen(kResolveTag);
+            if (text.compare(0, tl, kResolveTag) == 0) {
+                size_t p = tl;
+                while (p < text.size() && out.size() < kResolvedMax) {
+                    ResolveChain c;
+                    unsigned v[5] = {};
+                    int used = 0;
+                    if (std::sscanf(text.c_str() + p, "%u,%u,%u,%u,%u;%n", &v[0], &v[1], &v[2], &v[3], &v[4], &used) != 5 ||
+                        used <= 0 || v[0] >= kPcInlineBufs || v[1] < 1 || v[1] > 3) {
+                        return {};  // malformed: resolve nothing (the module then reads zeros: logged by the caller)
+                    }
+                    c.slot = v[0];
+                    c.depth = v[1];
+                    c.off[0] = v[2];
+                    c.off[1] = v[3];
+                    c.off[2] = v[4];
+                    out.push_back(c);
+                    p += static_cast<size_t>(used);
+                }
+            }
+        }
+        i += wc;
+    }
+    return out;
+}
 
 uint32_t spirv_ubo_binding_mask(const std::vector<uint32_t>& words) {
     // OpDecorate <id> DescriptorSet kUboSet, then OpDecorate <id> Binding b of the same id.
@@ -657,7 +715,9 @@ uint32_t translator_env_switches() {
             const char* e = std::getenv(name);
             return e != nullptr && e[0] != '\0' && e[0] != '0';
         };
-        return on("CYP_NO_CONST_HOIST") ? 1u : 0u;
+        return (on("CYP_NO_CONST_HOIST") ? 1u : 0u) | (on("CYP_EXTRA_PREAMBLE_ROUND") ? 2u : 0u) |
+               (on("CYP_RESOLVE_PTRS") ? 4u : 0u) | (on("CYP_QUAD_REDUCE") ? 8u : 0u) |
+               (on("CYP_LANE_REDUCE") ? 16u : 0u) | (on("CYP_WF_PREHEADER") ? 32u : 0u);
     }();
     return mask;
 }
@@ -718,7 +778,13 @@ bool translate_air_to_spirv(
                 ctr.translated[si].fetch_add(1, std::memory_order_relaxed);
                 const size_t words_before = out_spirv.size();
                 maybe_relax_precision(fn, out_spirv);  // P3 experiment; the cache keeps the unrelaxed module
-                info.post_processed = out_spirv.size() != words_before;  // every relaxed result adds an OpDecorate
+                maybe_merge_image_fences(fn, out_spirv);
+                maybe_drop_subgroup_shared_fences(fn, out_spirv);
+                maybe_unroll_depth_filters(fn, out_spirv);
+                bool bw = maybe_vol_lds(fn, out_spirv);
+                bw = maybe_material_gate(fn, out_spirv) || bw;
+                bw = maybe_skin_reuse(fn, out_spirv) || bw;
+                info.post_processed = bw || out_spirv.size() != words_before;  // every relaxed result adds an OpDecorate
             }
             return true;
         }
@@ -728,7 +794,13 @@ bool translate_air_to_spirv(
     if (!info.fallback && !info.passthrough) {
         const size_t words_before = out_spirv.size();
         maybe_relax_precision(fn, out_spirv);
-        info.post_processed = out_spirv.size() != words_before;
+        maybe_merge_image_fences(fn, out_spirv);
+        maybe_drop_subgroup_shared_fences(fn, out_spirv);
+        maybe_unroll_depth_filters(fn, out_spirv);
+        bool bw = maybe_vol_lds(fn, out_spirv);
+        bw = maybe_material_gate(fn, out_spirv) || bw;
+        bw = maybe_skin_reuse(fn, out_spirv) || bw;
+        info.post_processed = bw || out_spirv.size() != words_before;
     }
     return true;
 }

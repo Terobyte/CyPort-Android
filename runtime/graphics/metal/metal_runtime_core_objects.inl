@@ -43,6 +43,9 @@ struct CypMTLTexture : objc::ObjcObject {
     vk::VkAllocatedImage vk_img{};
     VkImageView array_view = VK_NULL_HANDLE;
     uint64_t mtl_pixel_format = 80;  // BGRA8Unorm
+    // probe_skip (CYP_PROBE_SKIP): decision for the view begun by the last clearing pass into this texture.
+    // 0 = none yet (draw), 1 = skip, 2 = draw. Zero by default: textures may come from zeroed memory.
+    uint8_t probe_skip = 0;
     uint64_t texture_type = 2;
     uint64_t width = 1;
     uint64_t height = 1;
@@ -127,6 +130,8 @@ struct CypMTLFunction : objc::ObjcObject {
     uint8_t module_id_size = 0;
     // EXP kExpQcomUboCbuffers: kUboSet bindings the module declares (scan_spirv_vertex_inputs); 0 = none.
     uint32_t ubo_mask = 0;
+    // CYP_RESOLVE_PTRS: argument-buffer pointer chains resolved on the CPU per draw (resolve_stage_pointers).
+    std::vector<ResolveChain> resolve;
     uint8_t module_id[VK_MAX_SHADER_MODULE_IDENTIFIER_SIZE_EXT] = {};
     // What the two vectors held before they were dropped (logs), and where to read them back for a dump:
     // spv_cache_path = entry of the SPIR-V disk cache ("" = only in `spirv`), AIR = PSO library fn_<lib_key>.bin.
@@ -154,6 +159,10 @@ struct CypMTLFunction : objc::ObjcObject {
     // Vertex shaders: the game's skinning (spirv_vs_skinned: a uvec4 bone-index attribute and weights normalised by
     // their sum). Statistics only (skin_stats).
     bool skinned = false;
+    // cyport_rp_narrow_deps only (scan_spirv_vertex_inputs, vertex and fragment shaders): the SPIR-V provably stores
+    // to no buffer / image memory (no OpStore / OpCopyMemory into StorageBuffer, PhysicalStorageBuffer, Uniform,
+    // Image or Generic pointers, no atomics, no OpImageWrite). false = unknown or writes (zeroed objects are safe).
+    bool spv_no_mem_writes = false;
     uint32_t vertex_input_mask = 0;  // vertex shaders: Input Locations ([[attribute(n)]]) the SPIR-V reads
     uint32_t vertex_input_int_mask = 0;   // ... of those, integer-typed inputs
     uint32_t vertex_input_sint_mask = 0;  // ... of those, signed integer inputs
@@ -437,12 +446,24 @@ struct CypMTLCommandBuffer : objc::ObjcObject {
     // next pass directly follows it) and that pass's attachment hash.
     uint32_t enc_since_rp = 1;
     uint64_t last_rp_att_hash = 0;
+    // cyport_rp_narrow_deps (core_state.inl, g_rp_narrow): the VkCommandBuffer the last game render pass of this
+    // object ended in and its command generation right after that end (VK_NULL_HANDLE = no candidate); whether that
+    // pass bound a pipeline whose shaders may write memory or rendered into a texture over a buffer. Guarded like
+    // compute_finish_pending; rpn_pass_writes is atomic because parallel sub-encoders bind pipelines concurrently.
+    VkCommandBuffer rpn_cmd = VK_NULL_HANDLE;
+    uint32_t rpn_gen = 0;
+    bool rpn_prev_writes = false;
+    std::atomic<bool> rpn_pass_writes{false};
     // Pipeline state last added to this command buffer's fault trace (trace_cb collapses repeats anyway): repeated
     // binds of one PSO skip the trace's string building and lock. Atomic: parallel sub-encoders share the buffer.
     std::atomic<const void*> last_traced_pso{nullptr};
+    // The fault trace in this command buffer (trace, below) is at its cap: trace_append adds nothing more, so a bind
+    // need not build its tag. Set by trace_cb, cleared by take_cb_trace (both under trace_busy); read without it.
+    std::atomic<bool> trace_full{false};
     // GPU completion tracking (see "GPU completion tracking"): submission sequence number (0 = never
     // submitted), MTLCommandBufferStatus and CLOCK_MONOTONIC submit / completion times.
     uint64_t submit_seq = 0;
+    uint32_t frame_ts_slot1 = 0;  // frame_ts query slot + 1 of a presenting command buffer, 0 = none (alloc_object memory is zeroed, no ctor)
     std::atomic<uint32_t> status{0};
     int64_t submit_ns = 0;
     // When the last vkQueueSubmit of this command buffer returned (0 = not submitted): the earliest the GPU can have
@@ -481,6 +502,8 @@ struct CypMTLCommandBuffer : objc::ObjcObject {
     VkBuffer args_buf = VK_NULL_HANDLE;
     VkDeviceSize args_off = 0, args_end = 0;
     VkDeviceSize args_next = 0;
+    // cyport_draw_fence budget mode (draw_fence_policy.hpp): indexed work since the last marker in this target.
+    uint64_t fence_acc = 0;
     // Args ring chunks (by buffer handle: a chunk is freed only with no reference left, so a handle cannot be reused
     // while listed here) that recording targets of this command buffer took blocks from (the command buffer itself and
     // its parallel sub-encoders): one reference each (ArgsChunk::open), dropped once this command buffer has its

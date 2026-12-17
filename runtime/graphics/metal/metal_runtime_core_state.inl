@@ -157,6 +157,20 @@ public:
 // order the command buffers are submitted in. Exclusive still: a swapchain image (its layout and acquire semaphore
 // change only under the exclusive lock: nextDrawable, presentDrawable:, a commit with swapchain work) and
 // everything when MetalDebugOptions::legacy_recording_lock asks for the old behaviour.
+// EXPERIMENT cyport_barrier_diet (CYP_BARRIER_DIET words, Fable plan 3): 1 = no ALL->ALL barrier at command buffer
+// (chunk) start, 2 = compute finish without HOST / INDIRECT_COMMAND_READ and with explicit stages, 4 = dispatch
+// prologue without HOST. Read once.
+inline uint32_t barrier_diet_bits() {
+    static const uint32_t bits = [] {
+        const char* e = ::getenv("CYP_BARRIER_DIET");
+        if (!e) return 0u;
+        const std::string w(e);
+        return (w.find("cbstart") != std::string::npos ? 1u : 0u) | (w.find("finish") != std::string::npos ? 2u : 0u) |
+               (w.find("host") != std::string::npos ? 4u : 0u);
+    }();
+    return bits;
+}
+
 inline bool blit_needs_exclusive(const CypMTLTexture* a, const CypMTLTexture* b = nullptr) {
     return legacy_recording_lock() || (a && a->is_swapchain_image) || (b && b->is_swapchain_image);
 }
@@ -355,6 +369,48 @@ long long read_sysfs_ll(const char* path) {
     std::fclose(f);
     return v;
 }
+// Memory side of the window (Fable 12-16, telling streaming / paging apart from GPU cost): the process's major and
+// minor page faults since the last line (/proc/self/stat fields 10 and 12), memory PSI "some"/"full" avg10
+// (/proc/pressure/memory, -1 when SELinux hides it) and MemAvailable.
+bool read_self_faults(unsigned long long* minflt, unsigned long long* majflt) {
+    FILE* f = std::fopen("/proc/self/stat", "r");
+    if (!f) return false;
+    char buf[1024];
+    const size_t n = std::fread(buf, 1, sizeof(buf) - 1, f);
+    std::fclose(f);
+    buf[n] = 0;
+    const char* p = std::strrchr(buf, ')');  // comm may hold spaces
+    if (!p) return false;
+    char state = 0;
+    int ppid = 0, pgrp = 0, sess = 0, tty = 0, tpgid = 0;
+    unsigned flags = 0;
+    unsigned long long cmin = 0, cmaj = 0;
+    return std::sscanf(p + 1, " %c %d %d %d %d %d %u %llu %llu %llu %llu", &state, &ppid, &pgrp, &sess, &tty, &tpgid,
+                       &flags, minflt, &cmin, majflt, &cmaj) == 11;
+}
+void read_mem_psi(double* some10, double* full10) {
+    *some10 = *full10 = -1.0;
+    FILE* f = std::fopen("/proc/pressure/memory", "r");
+    if (!f) return;
+    char line[256];
+    while (std::fgets(line, sizeof(line), f)) {
+        double v = 0;
+        if (std::sscanf(line, "some avg10=%lf", &v) == 1) *some10 = v;
+        else if (std::sscanf(line, "full avg10=%lf", &v) == 1) *full10 = v;
+    }
+    std::fclose(f);
+}
+long long read_mem_available_mib() {
+    FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[128];
+    long long kb = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::sscanf(line, "MemAvailable: %lld kB", &kb) == 1) break;
+    }
+    std::fclose(f);
+    return kb > 0 ? kb / 1024 : -1;
+}
 void log_device_thermal_state() {
     using AcquireFn = void* (*)();
     using StatusFn = int (*)(void*);
@@ -383,8 +439,20 @@ void log_device_thermal_state() {
     const float headroom = vk::perf_hint::thermal_headroom();
     char hb[24] = "n/a";
     if (!std::isnan(headroom)) std::snprintf(hb, sizeof(hb), "%.2f", headroom);
-    CYP_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s)",
-             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb);
+    static unsigned long long s_min = 0, s_maj = 0;
+    unsigned long long mn = 0, mj = 0;
+    const bool have_flt = read_self_faults(&mn, &mj);
+    const unsigned long long dmin = have_flt && s_min ? mn - s_min : 0, dmaj = have_flt && s_maj ? mj - s_maj : 0;
+    if (have_flt) {
+        s_min = mn;
+        s_maj = mj;
+    }
+    double psi_some = -1, psi_full = -1;
+    read_mem_psi(&psi_some, &psi_full);
+    CYP_LOGI(kTag, "Device state: thermal status %s, headroom %s | GPU clock %s (cap %s) | page faults major %llu minor %llu "
+             "| mem PSI some %.2f full %.2f | MemAvailable %lld MiB",
+             st >= 0 && st <= 6 ? kStatus[st] : "n/a", hb, clk, capb, dmaj, dmin, psi_some, psi_full,
+             read_mem_available_mib());
 }
 
 // <shader_cache>/hot_pipelines.txt: the pipeline cache lives in a per-shader-cache-version directory
@@ -445,6 +513,7 @@ struct SlotDiag {
     uint8_t depth_view = 0;   // binding 6 holds this texture's own depth view (else the D32 fallback)
     uint32_t generation = 0;  // registrations of this slot so far (> 1: recycled id)
     uint64_t live_frame = 0, released_frame = 0;
+    uint64_t image = 0;       // VkImage behind the slot (views share their parent's): render-target liveness diagnostics
 };
 std::vector<SlotDiag> g_slot_diag;
 struct SamplerDiag {
@@ -500,6 +569,7 @@ void note_slot_live(const CypMTLTexture* t) {
     ++d->generation;
     d->live_frame = g_present_count.load(std::memory_order_relaxed);
     d->released_frame = 0;
+    d->image = reinterpret_cast<uint64_t>(t->vk_img.image);
 }
 
 struct PushConstantsData {
@@ -512,7 +582,16 @@ struct PushConstantsData {
     // slots: the translator reads them here (kPcInlineBufs, metal_shaders.hpp), saving the table load per draw.
     uint64_t bufs_a[kPcInlineBufs]{};
     uint64_t bufs_b[kPcInlineBufs]{};
+    // CYP_RESOLVE_PTRS (resolve_stage_pointers): tables of the resolved pointers past the inline ones, then those.
+    uint64_t resolved_bda_a = g_null_bda;
+    uint64_t resolved_bda_b = g_null_bda;
+    uint64_t resolved_a[kPcResolvedInlineA]{};
+    uint64_t resolved_b[kPcResolvedInlineB]{};
 };
+static_assert(offsetof(PushConstantsData, resolved_bda_a) == kPcResolvedBdaA * 8 &&
+                  offsetof(PushConstantsData, resolved_a) == kPcFirstResolvedInline * 8 &&
+                  sizeof(PushConstantsData) == kPcMembers * 8,
+              "PushConstantsData resolved members must match the AIR->SPIR-V translator");
 static_assert(offsetof(PushConstantsData, bufs_a) == kPcFirstInlineBuf * 8 &&
                   offsetof(PushConstantsData, bufs_b) == (kPcFirstInlineBuf + kPcInlineBufs) * 8,
               "PushConstantsData layout must match the AIR->SPIR-V translator");
@@ -548,6 +627,7 @@ uint32_t g_max_bindless_depth = 0;    // binding 6 (depth-compare views) descrip
 bool g_dyn_topology = false;
 PFN_vkCmdSetPrimitiveTopology g_pfn_set_topology = nullptr;
 PFN_vkCmdSetPrimitiveRestartEnable g_pfn_set_restart = nullptr;
+bool g_list_restart = false;  // primitiveTopologyListRestart enabled and in use (set with g_dyn_topology)
 // Vulkan 1.3 core: per-draw vertex binding strides (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE). Metal Shader
 // Converter pipelines declare their vertex buffers with MTLBufferLayoutStrideDynamic and pass the stride with
 // setVertexBuffer:offset:attributeStride:atIndex: on every draw.
@@ -625,6 +705,14 @@ void init_dynamic_topology() {
     }
     CYP_LOGI(kTag, "Dynamic vertex binding strides: %s", g_pfn_bind_vb2 ? "on" : "OFF (dynamic strides read as 0)");
     g_dyn_topology = g_pfn_set_topology != nullptr && g_pfn_set_restart != nullptr;
+    {
+        // Marker cyport_no_list_restart: lists drawn without restart, as before 0.1.312 (A/B).
+        struct stat st{};
+        const bool off = ::stat("/sdcard/cyport-android/cyport_no_list_restart", &st) == 0;
+        g_list_restart = g_dyn_topology && g_vk->list_restart_enabled() && !off;
+        CYP_LOGI(kTag, "Primitive restart on triangle lists: %s", g_list_restart ? "on (Metal semantics)"
+                 : off ? "off (marker cyport_no_list_restart)" : "off (driver without primitiveTopologyListRestart)");
+    }
     CYP_LOGI(kTag, "Dynamic primitive topology: %s (device api %u.%u)", g_dyn_topology ? "on" : "OFF (strips drawn as lists)",
              VK_VERSION_MAJOR(props.apiVersion), VK_VERSION_MINOR(props.apiVersion));
 }
@@ -658,7 +746,9 @@ bool cmd_set_primitive_type(CypMTLCommandBuffer* cb, uint64_t prim, bool no_rast
     const VkPrimitiveTopology topo =
         no_raster ? VK_PRIMITIVE_TOPOLOGY_POINT_LIST
                   : (prim == 4 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
-    const VkBool32 restart = (!no_raster && prim == 4) ? VK_TRUE : VK_FALSE;
+    // Metal restarts every indexed draw; lists too when the driver can (g_list_restart). draw_topology still plans
+    // list splits without restart: chunks are cut at whole triangles either way.
+    const VkBool32 restart = (!no_raster && (prim == 4 || (prim == 3 && g_list_restart))) ? VK_TRUE : VK_FALSE;
     if (cb->cur_prim_topology != static_cast<int32_t>(topo)) {
         g_pfn_set_topology(cb->cmd, topo);
         cb->cur_prim_topology = static_cast<int32_t>(topo);
@@ -691,6 +781,84 @@ inline draw_split::Topology draw_topology(uint64_t prim, bool no_raster, bool* r
 // fixed before the first render pass is created (init_indexed_draw_split, from register_metal_framework).
 uint32_t g_split_threshold = 0;
 bool g_split_wait = false;
+// cyport_draw_fence: vkCmdWriteBufferMarkerAMD after selected draws into a scratch buffer (ensure_bindless_infra).
+// On Turnip it is a CCU flush + RB_DONE_TS event inside the pass: the per-draw part of forensic breadcrumbs.
+// Bounds checks of fixed-function fetch: vertex bindings with an offset past their buffer (bound as zeros),
+// indexed draws with an index offset past the index buffer (skipped), and indexed draws whose indices run past it.
+std::atomic<uint64_t> g_oob_vb{0}, g_oob_ib{0}, g_oob_ib_len{0};
+uint32_t g_draw_fence = 0;
+uint32_t g_draw_fence_min = 0;
+vk::VkAllocatedBuffer g_draw_fence_buf{};
+
+// --- EXPERIMENT cyport_rp_narrow_deps (MetalDebugOptions::rp_narrow_deps) -----------------------------------------
+// Every game render pass begins with the external dependency deps[0] (cb_render_encoder_impl) whose destination
+// includes DRAW_INDIRECT and VERTEX_INPUT; on Turnip a CP-stage destination after a GPU-stage source is a wait for
+// idle + wait for ME at every vkCmdBeginRenderPass. Those destination stages only matter when something between the
+// previous synchronization and this pass wrote memory that this pass fetches as indirect arguments, indices or
+// vertices. With the marker, a pass may drop them only when the command buffer it is recorded into provably did
+// nothing but the previous game render pass since then:
+//  - the previous game render pass ended in this same VkCommandBuffer (cb->rpn_cmd, set right after its
+//    vkCmdEndRenderPass), and
+//  - no command that can write memory was recorded into that VkCommandBuffer since then: every such entry point
+//    (dispatches, copies, fills, clears, blits, query copies, acceleration structure builds) plus vkBeginCommandBuffer,
+//    vkCmdBeginRenderPass and vkCmdExecuteCommands is wrapped by a thunk that bumps a per-command-buffer generation
+//    (g_rpn_gen, a hashed table: a collision only bumps more often, i.e. narrows less), and the generation is the
+//    one stored at that end (cb->rpn_gen), and
+//  - no pipeline bound in the previous pass has a vertex or fragment shader that may write memory
+//    (CypMTLFunction::spv_no_mem_writes, from a SPIR-V scan; cb->rpn_pass_writes) and none of its attachments is a
+//    texture over a buffer, and
+//  - heap aliasing is off (a render target's memory can be a buffer of the next pass then).
+// Installed only with the marker (install_rp_narrow_thunks): without it nothing here runs.
+bool g_rp_narrow = false;
+constexpr uint32_t kRpnGenSlots = 4096;
+std::array<std::atomic<uint32_t>, kRpnGenSlots> g_rpn_gen{};
+std::atomic<uint64_t> g_rpn_narrowed{0};    // pass boundaries that used the narrowed dependency
+std::atomic<uint64_t> g_rpn_kept_cmds{0};   // after a game pass in the same command buffer, commands in between
+std::atomic<uint64_t> g_rpn_kept_writes{0}; // ... nothing in between, but the earlier pass may have written memory
+inline std::atomic<uint32_t>& rpn_gen_slot(VkCommandBuffer cmd) {
+    const uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(cmd)) * 0x9E3779B97F4A7C15ULL;
+    return g_rpn_gen[static_cast<size_t>(h >> 52) & (kRpnGenSlots - 1)];
+}
+inline uint32_t rpn_gen_now(VkCommandBuffer cmd) { return rpn_gen_slot(cmd).load(std::memory_order_relaxed); }
+template <int Id, typename R, typename... A>
+struct RpnThunk {
+    static inline R(VKAPI_PTR* orig)(VkCommandBuffer, A...) = nullptr;
+    static R VKAPI_PTR call(VkCommandBuffer cmd, A... a) {
+        rpn_gen_slot(cmd).fetch_add(1, std::memory_order_relaxed);
+        return orig(cmd, a...);
+    }
+};
+template <int Id, typename R, typename... A>
+void install_rpn_thunk(R(VKAPI_PTR*& p)(VkCommandBuffer, A...)) {
+    if (!p) return;
+    RpnThunk<Id, R, A...>::orig = p;
+    p = &RpnThunk<Id, R, A...>::call;
+}
+// Once, from register_metal_framework, before anything records (like install_vk_call_accounting; either may wrap
+// the other). A new memory-writing vkCmd* entry point used by the runtime must be added here.
+void install_rp_narrow_thunks() {
+    static bool s_done = false;
+    if (!g_rp_narrow || s_done) return;
+    s_done = true;
+    install_rpn_thunk<0>(vkBeginCommandBuffer);
+    install_rpn_thunk<1>(vkCmdBeginRenderPass);
+    install_rpn_thunk<2>(vkCmdExecuteCommands);
+    install_rpn_thunk<3>(vkCmdDispatch);
+    install_rpn_thunk<4>(vkCmdDispatchIndirect);
+    install_rpn_thunk<5>(vkCmdCopyBuffer);
+    install_rpn_thunk<6>(vkCmdCopyBufferToImage);
+    install_rpn_thunk<7>(vkCmdCopyImage);
+    install_rpn_thunk<8>(vkCmdCopyImageToBuffer);
+    install_rpn_thunk<9>(vkCmdCopyQueryPoolResults);
+    install_rpn_thunk<10>(vkCmdFillBuffer);
+    install_rpn_thunk<11>(vkCmdBlitImage);
+    install_rpn_thunk<12>(vkCmdClearColorImage);
+    install_rpn_thunk<13>(vkCmdClearDepthStencilImage);
+    install_rpn_thunk<14>(vkCmdBuildAccelerationStructuresKHR);
+    install_rpn_thunk<15>(vkCmdCopyAccelerationStructureKHR);
+    install_rpn_thunk<16>(vkCmdWriteAccelerationStructuresPropertiesKHR);
+    CYP_LOGI(kTag, "Render pass narrow dependencies: command generation thunks installed");
+}
 constexpr VkPipelineStageFlags kSplitWaitStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT;
 // Subpass 0 -> subpass 0, execution only (no access masks), not BY_REGION: vertex-stage source and destination are
 // not framebuffer-space stages, and the source is not logically later than the destination (VUID 00867 / 02285).
